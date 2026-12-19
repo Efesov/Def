@@ -3,16 +3,18 @@ import os
 import math
 import html
 from pathlib import Path
+from datetime import datetime
 
 import cv2
 import numpy as np
 import pydicom
 import tifffile
 
-from PySide6.QtCore import Qt, QTimer, Signal, QSettings
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import (
     QImage, QPixmap, QPen, QColor,
-    QPainter, QTextDocument, QPdfWriter
+    QPainter, QTextDocument, QPdfWriter,
+    QShortcut, QKeySequence
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget,
@@ -26,13 +28,23 @@ from PySide6.QtWidgets import (
 )
 
 
-APP_NAME = "DefectVision NDT PRO 1.0"
+APP_NAME = "DefectVision NDT PRO 1.2"
 
 FORMATS = {
     ".dcm", ".dicom", ".diconde",
     ".tif", ".tiff", ".png",
     ".bmp", ".jpg", ".jpeg"
 }
+
+DCM_FORMATS = {
+    ".dcm", ".dicom", ".diconde"
+}
+
+PIXEL_TAGS = (
+    "PixelData",
+    "FloatPixelData",
+    "DoubleFloatPixelData"
+)
 
 
 STYLE = """
@@ -119,157 +131,373 @@ QStatusBar {
 """
 
 
+# ==========================================
+# ДИАГНОСТИКА DICOM / DICONDE
+# ==========================================
+
+def create_diagnostic(path):
+
+    report = [
+        "DEFECTVISION NDT PRO 1.2",
+        "ДИАГНОСТИКА DICOM / DICONDE",
+        "=" * 65,
+        "Дата: " + datetime.now().strftime(
+            "%d.%m.%Y %H:%M:%S"
+        ),
+        ""
+    ]
+
+    try:
+        size = os.path.getsize(path)
+
+        report.append(
+            f"Размер файла: {size} байт"
+        )
+
+        report.append(
+            f"Размер файла: {size / 1048576:.3f} МБ"
+        )
+
+        with open(path, "rb") as file:
+            header = file.read(132)
+
+        report.append(
+            "Сигнатура DICM: "
+            + (
+                "ЕСТЬ"
+                if header[128:132] == b"DICM"
+                else "НЕТ"
+            )
+        )
+
+    except Exception as error:
+
+        report.append(
+            "Ошибка доступа: "
+            + type(error).__name__
+        )
+
+        return "\n".join(report)
+
+    report.append(
+        "Версия pydicom: "
+        + pydicom.__version__
+    )
+
+    try:
+        ds = pydicom.dcmread(path)
+
+        report.append(
+            "Стандартное чтение: УСПЕШНО"
+        )
+
+    except Exception as error:
+
+        report.append(
+            "Ошибка стандартного чтения: "
+            + type(error).__name__
+        )
+
+        try:
+            ds = pydicom.dcmread(
+                path,
+                force=True
+            )
+
+            report.append(
+                "Принудительное диагностическое "
+                "чтение выполнено."
+            )
+
+            report.append(
+                "Структура требует дополнительной проверки."
+            )
+
+        except Exception as second_error:
+
+            report.append(
+                "Ошибка повторного чтения: "
+                + type(second_error).__name__
+            )
+
+            return "\n".join(report)
+
+    report.append("")
+    report.append("ПАРАМЕТРЫ ИЗОБРАЖЕНИЯ")
+    report.append("-" * 65)
+
+    fields = [
+        "Rows",
+        "Columns",
+        "BitsAllocated",
+        "BitsStored",
+        "HighBit",
+        "PixelRepresentation",
+        "SamplesPerPixel",
+        "PhotometricInterpretation",
+        "NumberOfFrames",
+        "PixelSpacing",
+        "ImagerPixelSpacing",
+        "SOPClassUID",
+        "RescaleSlope",
+        "RescaleIntercept",
+        "PlanarConfiguration",
+        "LossyImageCompression"
+    ]
+
+    for name in fields:
+
+        try:
+            value = getattr(
+                ds,
+                name,
+                "НЕ НАЙДЕНО"
+            )
+
+            report.append(
+                f"{name}: {value}"
+            )
+
+        except Exception:
+
+            report.append(
+                f"{name}: ОШИБКА ЧТЕНИЯ"
+            )
+
+    try:
+
+        meta = getattr(
+            ds,
+            "file_meta",
+            None
+        )
+
+        syntax = getattr(
+            meta,
+            "TransferSyntaxUID",
+            "НЕ НАЙДЕНО"
+        )
+
+        report.append(
+            f"TransferSyntaxUID: {syntax}"
+        )
+
+        if hasattr(syntax, "name"):
+
+            report.append(
+                f"Тип кодирования: {syntax.name}"
+            )
+
+    except Exception:
+
+        report.append(
+            "Ошибка чтения TransferSyntaxUID"
+        )
+
+    report.append("")
+    report.append("ПИКСЕЛЬНЫЕ ДАННЫЕ")
+    report.append("-" * 65)
+
+    for tag_name in PIXEL_TAGS:
+
+        try:
+
+            exists = tag_name in ds
+
+            report.append(
+                tag_name + ": "
+                + ("ЕСТЬ" if exists else "НЕТ")
+            )
+
+        except Exception:
+
+            report.append(
+                tag_name + ": ОШИБКА"
+            )
+
+    report.append("")
+    report.append("СТРУКТУРА ТЕГОВ")
+    report.append("-" * 65)
+
+    element_count = [0]
+
+    def inspect(dataset, depth=0):
+
+        if depth > 12:
+            report.append(
+                "Достигнут предел вложенности."
+            )
+            return
+
+        for tag in dataset.keys():
+
+            if element_count[0] >= 20000:
+                return
+
+            element_count[0] += 1
+
+            try:
+
+                elem = dataset[tag]
+
+                prefix = "  " * depth
+
+                line = (
+                    f"{prefix}{elem.tag} "
+                    f"VR={elem.VR} "
+                    f"{elem.name}"
+                )
+
+                if elem.VR == "SQ":
+
+                    report.append(
+                        line
+                        + f" | Элементов: {len(elem.value)}"
+                    )
+
+                    for index, child in enumerate(
+                        elem.value
+                    ):
+
+                        if element_count[0] >= 20000:
+                            break
+
+                        report.append(
+                            prefix
+                            + f"  Объект №{index + 1}"
+                        )
+
+                        inspect(
+                            child,
+                            depth + 1
+                        )
+
+                elif isinstance(
+                    elem.value,
+                    (bytes, bytearray)
+                ):
+
+                    byte_count = len(
+                        elem.value
+                    )
+
+                    report.append(
+                        line
+                        + f" | Размер: {byte_count} байт"
+                    )
+
+                    if byte_count > 100000:
+
+                        report.append(
+                            prefix
+                            + ">>> КРУПНЫЙ БЛОК ДАННЫХ"
+                        )
+
+                else:
+
+                    report.append(line)
+
+            except Exception as error:
+
+                report.append(
+                    f"{tag}: ошибка "
+                    + type(error).__name__
+                )
+
+    try:
+
+        inspect(ds)
+
+    except Exception as error:
+
+        report.append(
+            "Ошибка обхода структуры: "
+            + type(error).__name__
+        )
+
+    if element_count[0] >= 20000:
+
+        report.append(
+            "Отчёт ограничен 20000 элементами."
+        )
+
+    report.append("")
+    report.append("=" * 65)
+    report.append("КОНЕЦ ДИАГНОСТИКИ")
+
+    return "\n".join(report)
+
+
+# ==========================================
+# ЧТЕНИЕ СНИМКОВ
+# ==========================================
+
 def read_image(path):
 
     ext = Path(path).suffix.lower()
 
     metadata = {}
+
     invert = False
 
-    if ext in {".dcm", ".dicom", ".diconde"}:
+    if ext in DCM_FORMATS:
 
         ds = pydicom.dcmread(path)
 
-        if int(getattr(ds, "SamplesPerPixel", 1)) != 1:
-            raise ValueError(
-                "Требуется монохромный DICOM."
-            )
-
-        if int(getattr(ds, "NumberOfFrames", 1)) != 1:
-            raise ValueError(
-                "Многокадровые DICOM пока не поддерживаются."
-            )
-
-            pixel_tags = (
-            "PixelData",
-            "FloatPixelData",
-            "DoubleFloatPixelData"
-        )
-
-        if not any(tag in ds for tag in pixel_tags):
-
-            report = []
-
-            report.append(
-                "DEFECTVISION NDT PRO — диагностика DICONDE"
-            )
-
-            report.append(
-                "Размер файла: "
-                f"{os.path.getsize(path) / 1048576:.3f} МБ"
-            )
-
-            report.append(
-                "Строки: "
-                f"{getattr(ds, 'Rows', 'нет')}"
-            )
-
-            report.append(
-                "Столбцы: "
-                f"{getattr(ds, 'Columns', 'нет')}"
-            )
-
-            report.append(
-                "Разрядность: "
-                f"{getattr(ds, 'BitsAllocated', 'нет')}"
-            )
-
-            report.append(
-                "Кадров: "
-                f"{getattr(ds, 'NumberOfFrames', 'не указан')}"
-            )
-
-            report.append(
-                "SOP Class UID: "
-                f"{getattr(ds, 'SOPClassUID', 'нет')}"
-            )
-
-            report.append(
-                "Transfer Syntax UID: "
-                f"{getattr(ds.file_meta, 'TransferSyntaxUID', 'нет')}"
-            )
-
-            report.append("")
-            report.append("СТРУКТУРА ТЕГОВ:")
-            report.append("")
-
-            def inspect_dataset(dataset, level=0):
-
-                if level > 12:
-                    return
-
-                for elem in dataset:
-
-                    prefix = "  " * level
-
-                    line = (
-                        f"{prefix}{elem.tag} "
-                        f"VR={elem.VR} "
-                        f"{elem.name}"
-                    )
-
-                    if elem.VR == "SQ":
-
-                        report.append(
-                            line +
-                            f" — элементов: {len(elem.value)}"
-                        )
-
-                        for child in elem.value:
-                            inspect_dataset(
-                                child, level + 1
-                            )
-
-                    elif isinstance(
-                        elem.value,
-                        (bytes, bytearray)
-                    ):
-
-                        report.append(
-                            line +
-                            f" — {len(elem.value)} байт"
-                        )
-
-                    else:
-
-                        report.append(line)
-
-            inspect_dataset(ds)
-
-            diagnostic_path = (
-                Path.home()
-                / "DefectVision_Diagnostic.txt"
-            )
-
-            diagnostic_path.write_text(
-                "\n".join(report),
-                encoding="utf-8"
-            )
+        if not any(
+            name in ds for name in PIXEL_TAGS
+        ):
 
             raise ValueError(
                 "Стандартные пиксельные данные "
-                "не обнаружены.\n\n"
-                "Создан диагностический отчёт:\n"
-                f"{diagnostic_path}\n\n"
-                "Требуется проверка формата DICONDE."
+                "DICONDE не обнаружены.\n\n"
+                "Необходимо выполнить диагностику DCM."
+            )
+
+        if int(
+            getattr(ds, "SamplesPerPixel", 1)
+        ) != 1:
+
+            raise ValueError(
+                "Требуется монохромное изображение."
+            )
+
+        if int(
+            getattr(ds, "NumberOfFrames", 1)
+        ) != 1:
+
+            raise ValueError(
+                "Многокадровый DICOM "
+                "пока не поддерживается."
+            )
+
+        photo = str(
+            getattr(
+                ds,
+                "PhotometricInterpretation",
+                ""
+            )
+        )
+
+        if photo not in {
+            "MONOCHROME1",
+            "MONOCHROME2"
+        }:
+
+            raise ValueError(
+                "Неизвестный тип представления пикселей."
             )
 
         raw = ds.pixel_array.copy()
 
-        photo = str(
-            getattr(ds, "PhotometricInterpretation", "")
-        )
-
-        if photo not in {"MONOCHROME1", "MONOCHROME2"}:
-            raise ValueError(
-                "Неподдерживаемое представление DICOM."
-            )
-
-        invert = photo == "MONOCHROME1"
-
         from pydicom.pixels import apply_modality_lut
 
-        source = apply_modality_lut(raw, ds)
+        source = apply_modality_lut(
+            raw,
+            ds
+        )
+
+        invert = photo == "MONOCHROME1"
 
         metadata = {
             "Формат": "DICOM / DICONDE",
@@ -279,13 +507,16 @@ def read_image(path):
             "Модель": str(
                 getattr(ds, "ManufacturerModelName", "—")
             ),
-            "Разрядность": str(
+            "Bits Stored": str(
                 getattr(ds, "BitsStored", "—")
             ),
-            "PixelSpacing": str(
+            "Bits Allocated": str(
+                getattr(ds, "BitsAllocated", "—")
+            ),
+            "Pixel Spacing": str(
                 getattr(ds, "PixelSpacing", "—")
             ),
-            "ImagerPixelSpacing": str(
+            "Imager Pixel Spacing": str(
                 getattr(ds, "ImagerPixelSpacing", "—")
             )
         }
@@ -295,11 +526,13 @@ def read_image(path):
         with tifffile.TiffFile(path) as tif:
 
             if len(tif.pages) != 1:
+
                 raise ValueError(
                     "Требуется одностраничный TIFF."
                 )
 
             page = tif.pages[0]
+
             raw = page.asarray()
 
             invert = (
@@ -316,20 +549,27 @@ def read_image(path):
 
     else:
 
-        data = np.fromfile(path, dtype=np.uint8)
+        data = np.fromfile(
+            path,
+            dtype=np.uint8
+        )
 
         raw = cv2.imdecode(
-            data, cv2.IMREAD_UNCHANGED
+            data,
+            cv2.IMREAD_UNCHANGED
         )
 
         if raw is None:
+
             raise ValueError(
                 "Не удалось прочитать изображение."
             )
 
         if raw.ndim == 3:
+
             raw = cv2.cvtColor(
-                raw, cv2.COLOR_BGR2GRAY
+                raw,
+                cv2.COLOR_BGR2GRAY
             )
 
         source = raw
@@ -340,24 +580,29 @@ def read_image(path):
         }
 
     if raw.ndim != 2:
+
         raise ValueError(
-            "Требуется двумерное монохромное изображение."
+            "Требуется двумерное изображение."
         )
 
     if not np.isfinite(source).all():
+
         raise ValueError(
-            "Обнаружены некорректные значения пикселей."
+            "Обнаружены некорректные значения."
         )
 
     low, high = np.percentile(
-        source, [0.2, 99.8]
+        source,
+        [0.2, 99.8]
     )
 
     if high <= low:
+
         low = float(np.min(source))
         high = float(np.max(source))
 
     if high <= low:
+
         raise ValueError(
             "Нет перепадов яркости."
         )
@@ -367,14 +612,21 @@ def read_image(path):
     ) / (high - low)
 
     normalized = np.clip(
-        normalized, 0, 1
+        normalized,
+        0,
+        1
     ).astype(np.float32)
 
     if invert:
+
         normalized = 1.0 - normalized
 
     return raw, normalized, metadata
 
+
+# ==========================================
+# ПРОСМОТРЩИК
+# ==========================================
 
 class ImageView(QGraphicsView):
 
@@ -387,6 +639,7 @@ class ImageView(QGraphicsView):
         super().__init__()
 
         self.canvas = QGraphicsScene(self)
+
         self.setScene(self.canvas)
 
         self.image_item = self.canvas.addPixmap(
@@ -394,7 +647,10 @@ class ImageView(QGraphicsView):
         )
 
         self.measure_mode = False
+
         self.first_point = None
+
+        self.measure_lines = []
 
         self.setMouseTracking(True)
 
@@ -434,6 +690,7 @@ class ImageView(QGraphicsView):
         )
 
         if reset:
+
             self.fit_image()
 
     def fit_image(self):
@@ -452,7 +709,8 @@ class ImageView(QGraphicsView):
     def wheelEvent(self, event):
 
         factor = (
-            1.2 if event.angleDelta().y() > 0
+            1.2
+            if event.angleDelta().y() > 0
             else 1 / 1.2
         )
 
@@ -460,7 +718,10 @@ class ImageView(QGraphicsView):
 
         if 0.01 <= current * factor <= 64:
 
-            self.scale(factor, factor)
+            self.scale(
+                factor,
+                factor
+            )
 
             self.zoom_changed.emit(
                 self.transform().m11() * 100
@@ -485,15 +746,17 @@ class ImageView(QGraphicsView):
 
         if (
             self.measure_mode
-            and event.button() == Qt.MouseButton.LeftButton
+            and event.button()
+            == Qt.MouseButton.LeftButton
         ):
 
             point = self.mapToScene(
                 event.position().toPoint()
             )
 
-            if not self.image_item.boundingRect().contains(
-                point
+            if not (
+                self.image_item.boundingRect()
+                .contains(point)
             ):
                 return
 
@@ -506,23 +769,17 @@ class ImageView(QGraphicsView):
                 p1 = self.first_point
                 p2 = point
 
+                line = (
+                    p1.x(), p1.y(),
+                    p2.x(), p2.y()
+                )
+
                 distance = math.hypot(
                     p2.x() - p1.x(),
                     p2.y() - p1.y()
                 )
 
-                pen = QPen(
-                    QColor("#00ffcc")
-                )
-
-                pen.setWidth(2)
-                pen.setCosmetic(True)
-
-                self.canvas.addLine(
-                    p1.x(), p1.y(),
-                    p2.x(), p2.y(),
-                    pen
-                )
+                self.draw_measurement(line)
 
                 self.measured.emit(distance)
 
@@ -530,17 +787,48 @@ class ImageView(QGraphicsView):
 
             return
 
+        if event.button() == Qt.MouseButton.RightButton:
+
+            self.first_point = None
+
         super().mousePressEvent(event)
+
+    def draw_measurement(self, line):
+
+        pen = QPen(
+            QColor("#00ffcc")
+        )
+
+        pen.setWidth(2)
+        pen.setCosmetic(True)
+
+        self.canvas.addLine(
+            *line,
+            pen
+        )
+
+        self.measure_lines.append(
+            tuple(line)
+        )
 
     def clear_marks(self):
 
-        for item in list(self.canvas.items()):
+        for item in list(
+            self.canvas.items()
+        ):
 
             if item != self.image_item:
+
                 self.canvas.removeItem(item)
+
+        self.measure_lines.clear()
 
         self.first_point = None
 
+
+# ==========================================
+# ГЛАВНОЕ ОКНО
+# ==========================================
 
 class DefectVision(QMainWindow):
 
@@ -549,27 +837,29 @@ class DefectVision(QMainWindow):
         super().__init__()
 
         self.setWindowTitle(APP_NAME)
+
         self.resize(1600, 950)
 
         self.raw = None
         self.base = None
+
         self.current_path = None
 
         self.files = []
         self.distances = []
         self.anomaly_items = []
 
+        self.records = {}
+
         self.watch_folder = None
         self.file_states = {}
         self.imported = {}
         self.failed = {}
 
-        self.settings = QSettings(
-            "DefectVision", "NDT"
-        )
-
         self.render_timer = QTimer(self)
+
         self.render_timer.setSingleShot(True)
+
         self.render_timer.timeout.connect(
             self.render_image
         )
@@ -577,18 +867,54 @@ class DefectVision(QMainWindow):
         self.build_interface()
 
         self.timer = QTimer(self)
+
         self.timer.timeout.connect(
             self.check_folder
         )
+
         self.timer.start(3000)
 
+        self.shortcuts = []
+
+        keyboard = {
+            "Ctrl+O": self.open_files,
+            "Ctrl+D": self.diagnostic_dialog,
+            "Ctrl+P": self.export_pdf,
+            "F2": self.reset_filters,
+            "F3": self.analyze,
+            "F4": self.view.fit_image,
+            "F11": self.toggle_fullscreen
+        }
+
+        for sequence, action in keyboard.items():
+
+            shortcut = QShortcut(
+                QKeySequence(sequence),
+                self
+            )
+
+            shortcut.activated.connect(action)
+
+            self.shortcuts.append(shortcut)
+
         self.statusBar().showMessage(
-            "Готово. Откройте радиографический снимок."
+            "Готово. Версия 1.2"
         )
+
+    def toggle_fullscreen(self):
+
+        if self.isFullScreen():
+
+            self.showMaximized()
+
+        else:
+
+            self.showFullScreen()
 
     def make_button(self, text, action):
 
         button = QPushButton(text)
+
         button.clicked.connect(action)
 
         return button
@@ -599,49 +925,70 @@ class DefectVision(QMainWindow):
 
         self.setCentralWidget(central)
 
-        main_layout = QVBoxLayout(central)
+        main = QVBoxLayout(central)
 
         title = QLabel(
-            "◈  DEFECTVISION NDT PRO"
-            "     |     DIGITAL RADIOGRAPHY"
+            "◈ DEFECTVISION NDT PRO 1.2"
+            "     |     ЦИФРОВАЯ РАДИОГРАФИЯ"
         )
 
         title.setStyleSheet(
             "color:#38bdf8;"
-            "font-size:21px;"
+            "font-size:20px;"
             "font-weight:bold;"
-            "padding:8px;"
+            "padding:6px;"
         )
 
-        main_layout.addWidget(title)
+        main.addWidget(title)
 
         toolbar = QHBoxLayout()
 
-        tools = [
-            ("Открыть снимок", self.open_files),
+        buttons = [
+            ("Открыть", self.open_files),
             ("Автоимпорт", self.select_folder),
-            ("Остановить импорт", self.stop_watch),
-            ("Вписать", self.fit_image),
+            ("Стоп", self.stop_watch),
+            ("Вписать", self.view_fit),
             ("Оригинал", self.reset_filters),
-            ("Очистить отметки", self.clear_marks),
+            ("Очистить", self.clear_marks),
             ("Анализ", self.analyze),
-            ("Заключение PDF", self.export_pdf)
+            ("PDF", self.export_pdf)
         ]
 
-        for text, action in tools:
+        for text, action in buttons:
+
             toolbar.addWidget(
-                self.make_button(text, action)
+                self.make_button(
+                    text,
+                    action
+                )
             )
 
-        main_layout.addLayout(toolbar)
+        diagnostic_button = self.make_button(
+            "ДИАГНОСТИКА DCM",
+            self.diagnostic_dialog
+        )
+
+        diagnostic_button.setStyleSheet(
+            "background-color:#a65b00;"
+            "color:white;"
+            "font-weight:bold;"
+            "padding:9px;"
+        )
+
+        toolbar.addWidget(
+            diagnostic_button
+        )
+
+        main.addLayout(toolbar)
 
         splitter = QSplitter(
             Qt.Orientation.Horizontal
         )
 
-        main_layout.addWidget(splitter)
+        main.addWidget(splitter)
 
         left = QWidget()
+
         left_layout = QVBoxLayout(left)
 
         left_layout.addWidget(
@@ -654,9 +1001,13 @@ class DefectVision(QMainWindow):
             self.select_image
         )
 
-        left_layout.addWidget(self.file_list)
+        left_layout.addWidget(
+            self.file_list
+        )
 
-        card = QGroupBox("Карточка соединения")
+        card = QGroupBox(
+            "Карточка соединения"
+        )
 
         form = QFormLayout(card)
 
@@ -667,6 +1018,16 @@ class DefectVision(QMainWindow):
         self.welder = QLineEdit()
         self.report_number = QLineEdit()
         self.standard = QLineEdit()
+
+        self.card_fields = [
+            self.joint,
+            self.line,
+            self.diameter,
+            self.thickness,
+            self.welder,
+            self.report_number,
+            self.standard
+        ]
 
         form.addRow("Стык:", self.joint)
         form.addRow("Линия:", self.line)
@@ -679,10 +1040,14 @@ class DefectVision(QMainWindow):
         left_layout.addWidget(card)
 
         self.info = QPlainTextEdit()
-        self.info.setReadOnly(True)
-        self.info.setMaximumHeight(165)
 
-        left_layout.addWidget(self.info)
+        self.info.setReadOnly(True)
+
+        self.info.setMaximumHeight(180)
+
+        left_layout.addWidget(
+            self.info
+        )
 
         splitter.addWidget(left)
 
@@ -702,43 +1067,42 @@ class DefectVision(QMainWindow):
 
         splitter.addWidget(self.view)
 
-        right_scroll = QScrollArea()
-        right_scroll.setWidgetResizable(True)
+        scroll = QScrollArea()
+
+        scroll.setWidgetResizable(True)
 
         right = QWidget()
+
         right_layout = QVBoxLayout(right)
 
-        filters = QGroupBox("Обработка изображения")
+        filters = QGroupBox(
+            "Обработка изображения"
+        )
 
-        filter_layout = QVBoxLayout(filters)
+        layout = QVBoxLayout(filters)
 
         self.brightness = self.add_slider(
-            filter_layout,
-            "Яркость",
+            layout, "Яркость",
             -100, 100, 0
         )
 
         self.contrast = self.add_slider(
-            filter_layout,
-            "Контраст",
+            layout, "Контраст",
             10, 400, 100
         )
 
         self.sharpness = self.add_slider(
-            filter_layout,
-            "Резкость",
+            layout, "Резкость",
             0, 300, 0
         )
 
         self.noise = self.add_slider(
-            filter_layout,
-            "Подавление шума",
+            layout, "Подавление шума",
             0, 100, 0
         )
 
         self.gamma = self.add_slider(
-            filter_layout,
-            "Гамма",
+            layout, "Гамма",
             20, 300, 100
         )
 
@@ -755,22 +1119,30 @@ class DefectVision(QMainWindow):
             self.schedule_render
         )
 
-        filter_layout.addWidget(
+        layout.addWidget(
             self.equalize
         )
 
-        self.negative = QCheckBox("Негатив")
-        self.clahe = QCheckBox("CLAHE")
+        self.negative = QCheckBox(
+            "Негатив"
+        )
 
-        for box in [self.negative, self.clahe]:
+        self.clahe = QCheckBox(
+            "CLAHE"
+        )
+
+        for box in [
+            self.negative,
+            self.clahe
+        ]:
 
             box.stateChanged.connect(
                 self.schedule_render
             )
 
-            filter_layout.addWidget(box)
+            layout.addWidget(box)
 
-        filter_layout.addWidget(
+        layout.addWidget(
             self.make_button(
                 "Сбросить обработку",
                 self.reset_filters
@@ -779,14 +1151,20 @@ class DefectVision(QMainWindow):
 
         right_layout.addWidget(filters)
 
-        measurement = QGroupBox("Измерения")
+        measurement = QGroupBox(
+            "Измерения"
+        )
 
-        measure_layout = QVBoxLayout(measurement)
+        measure_layout = QVBoxLayout(
+            measurement
+        )
 
         self.scale = QDoubleSpinBox()
 
         self.scale.setDecimals(6)
+
         self.scale.setRange(0, 100)
+
         self.scale.setSingleStep(0.001)
 
         self.scale.setSpecialValueText(
@@ -797,10 +1175,12 @@ class DefectVision(QMainWindow):
             QLabel("Масштаб, мм/пиксель:")
         )
 
-        measure_layout.addWidget(self.scale)
+        measure_layout.addWidget(
+            self.scale
+        )
 
         self.ruler = QPushButton(
-            "Линейка — выберите 2 точки"
+            "Линейка — 2 точки"
         )
 
         self.ruler.setCheckable(True)
@@ -809,11 +1189,17 @@ class DefectVision(QMainWindow):
             self.toggle_ruler
         )
 
-        measure_layout.addWidget(self.ruler)
+        measure_layout.addWidget(
+            self.ruler
+        )
 
         self.measure_text = QPlainTextEdit()
+
         self.measure_text.setReadOnly(True)
-        self.measure_text.setMaximumHeight(130)
+
+        self.measure_text.setMaximumHeight(
+            120
+        )
 
         measure_layout.addWidget(
             self.measure_text
@@ -823,20 +1209,25 @@ class DefectVision(QMainWindow):
             self.refresh_measurements
         )
 
-        right_layout.addWidget(measurement)
+        right_layout.addWidget(
+            measurement
+        )
 
-        analysis_box = QGroupBox(
+        analysis = QGroupBox(
             "Поиск неоднородностей"
         )
 
         analysis_layout = QVBoxLayout(
-            analysis_box
+            analysis
         )
 
         self.threshold = QDoubleSpinBox()
 
-        self.threshold.setRange(0.1, 100)
-        self.threshold.setValue(6.0)
+        self.threshold.setRange(
+            0.1, 100
+        )
+
+        self.threshold.setValue(6)
 
         analysis_layout.addWidget(
             QLabel("Порог, % диапазона:")
@@ -863,36 +1254,62 @@ class DefectVision(QMainWindow):
             self.result
         )
 
-        right_layout.addWidget(analysis_box)
+        right_layout.addWidget(
+            analysis
+        )
 
         right_layout.addWidget(
-            QLabel("Описание результатов оператором:")
+            QLabel("Описание результатов:")
         )
 
         self.notes = QPlainTextEdit()
 
-        self.notes.setPlaceholderText(
-            "Введите описание индикаций..."
-        )
-
         self.notes.setMinimumHeight(100)
 
-        right_layout.addWidget(self.notes)
+        self.notes.setPlaceholderText(
+            "Описание оператором..."
+        )
+
+        right_layout.addWidget(
+            self.notes
+        )
+
+        warning = QLabel(
+            "Экспериментальная версия.\n"
+            "Требуется проверка специалистом."
+        )
+
+        warning.setStyleSheet(
+            "color:#e5aa43;"
+        )
+
+        warning.setWordWrap(True)
+
+        right_layout.addWidget(
+            warning
+        )
 
         right_layout.addStretch()
 
-        right_scroll.setWidget(right)
+        scroll.setWidget(right)
 
-        splitter.addWidget(right_scroll)
+        splitter.addWidget(scroll)
 
-        splitter.setSizes([290, 1000, 290])
+        splitter.setSizes([
+            285, 1000, 290
+        ])
 
         self.watch_label = QLabel(
-            "Автоимпорт: выключен"
+            "Автоимпорт: выкл."
         )
 
-        self.pixel_label = QLabel("GV: —")
-        self.zoom_label = QLabel("Масштаб: —")
+        self.pixel_label = QLabel(
+            "GV: —"
+        )
+
+        self.zoom_label = QLabel(
+            "Масштаб: —"
+        )
 
         self.statusBar().addPermanentWidget(
             self.pixel_label
@@ -907,17 +1324,27 @@ class DefectVision(QMainWindow):
         )
 
     def add_slider(
-        self, layout, name,
-        minimum, maximum, value
+        self,
+        layout,
+        name,
+        minimum,
+        maximum,
+        value
     ):
 
-        label = QLabel(f"{name}: {value}")
+        label = QLabel(
+            f"{name}: {value}"
+        )
 
         slider = QSlider(
             Qt.Orientation.Horizontal
         )
 
-        slider.setRange(minimum, maximum)
+        slider.setRange(
+            minimum,
+            maximum
+        )
+
         slider.setValue(value)
 
         slider.valueChanged.connect(
@@ -935,35 +1362,136 @@ class DefectVision(QMainWindow):
 
         return slider
 
-    def schedule_render(self, *args):
+    # ======================================
+    # ДИАГНОСТИКА
+    # ======================================
 
-        self.render_timer.start(100)
+    def diagnostic_dialog(self):
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Выберите DCM для диагностики",
+            "",
+            "DICOM (*.dcm *.DCM *.dicom *.diconde);;"
+            "Все файлы (*.*)"
+        )
+
+        if path:
+
+            self.save_diagnostic(path)
+
+    def save_diagnostic(self, path):
+
+        target, _ = QFileDialog.getSaveFileName(
+            self,
+            "Куда сохранить диагностику?",
+            str(
+                Path.home()
+                / "DefectVision_Diagnostic.txt"
+            ),
+            "Текстовый файл (*.txt)"
+        )
+
+        if not target:
+            return
+
+        if not target.lower().endswith(".txt"):
+
+            target += ".txt"
+
+        if (
+            Path(target).resolve()
+            == Path(path).resolve()
+        ):
+
+            QMessageBox.warning(
+                self,
+                APP_NAME,
+                "Нельзя перезаписывать исходный снимок."
+            )
+
+            return
+
+        try:
+
+            QApplication.setOverrideCursor(
+                Qt.CursorShape.WaitCursor
+            )
+
+            report = create_diagnostic(path)
+
+            Path(target).write_text(
+                report,
+                encoding="utf-8-sig"
+            )
+
+        except Exception as error:
+
+            QMessageBox.critical(
+                self,
+                "Ошибка диагностики",
+                str(error)
+            )
+
+            return
+
+        finally:
+
+            QApplication.restoreOverrideCursor()
+
+        QMessageBox.information(
+            self,
+            "Диагностика завершена",
+            "Текстовый отчёт сохранён:\n\n"
+            + target
+        )
+
+        self.statusBar().showMessage(
+            "Диагностика успешно сохранена."
+        )
+
+    # ======================================
+    # ОТКРЫТИЕ СНИМКОВ
+    # ======================================
 
     def open_files(self):
 
         paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Открыть радиографические снимки",
+            "Открыть снимки",
             "",
             "Снимки (*.dcm *.DCM *.dicom *.diconde "
             "*.tif *.tiff *.png *.bmp *.jpg *.jpeg);;"
             "Все файлы (*.*)"
         )
 
-        if paths:
+        if not paths:
+            return
 
-            first = self.add_file(paths[0])
+        first = self.add_file(
+            paths[0]
+        )
 
-            for path in paths[1:]:
-                self.add_file(path)
+        for path in paths[1:]:
 
-            self.file_list.setCurrentRow(first)
+            self.add_file(path)
+
+        if self.file_list.currentRow() == first:
+
+            self.select_image(first)
+
+        else:
+
+            self.file_list.setCurrentRow(
+                first
+            )
 
     def add_file(self, path):
 
         path = os.path.abspath(path)
 
         if path in self.files:
+
             return self.files.index(path)
 
         self.files.append(path)
@@ -974,63 +1502,165 @@ class DefectVision(QMainWindow):
 
         index = len(self.files) - 1
 
-        self.file_list.item(index).setToolTip(
-            path
-        )
+        self.file_list.item(
+            index
+        ).setToolTip(path)
 
         return index
+
+    def save_current_record(self):
+
+        if self.current_path is None:
+            return
+
+        self.records[self.current_path] = {
+
+            "fields": [
+                field.text()
+                for field in self.card_fields
+            ],
+
+            "notes": self.notes.toPlainText(),
+
+            "scale": self.scale.value(),
+
+            "distances": list(
+                self.distances
+            ),
+
+            "lines": list(
+                self.view.measure_lines
+            )
+        }
+
+    def restore_record(self, path):
+
+        record = self.records.get(
+            path, {}
+        )
+
+        values = record.get(
+            "fields",
+            [""] * len(self.card_fields)
+        )
+
+        for field, value in zip(
+            self.card_fields,
+            values
+        ):
+
+            field.setText(value)
+
+        self.notes.setPlainText(
+            record.get("notes", "")
+        )
+
+        self.scale.setValue(
+            record.get("scale", 0)
+        )
+
+        self.distances = list(
+            record.get("distances", [])
+        )
+
+        for line in record.get(
+            "lines", []
+        ):
+
+            self.view.draw_measurement(
+                line
+            )
+
+        self.refresh_measurements()
 
     def select_image(self, row):
 
         if row < 0 or row >= len(self.files):
             return
 
+        self.save_current_record()
+
         path = self.files[row]
+
+        self.current_path = None
+        self.raw = None
+        self.base = None
+
+        self.clear_marks()
+
+        self.view.image_item.setPixmap(
+            QPixmap()
+        )
+
+        self.info.clear()
+        self.notes.clear()
+
+        self.scale.setValue(0)
+
+        for field in self.card_fields:
+
+            field.clear()
+
+        self.pixel_label.setText(
+            "GV: —"
+        )
+
+        self.zoom_label.setText(
+            "Масштаб: —"
+        )
+
+        self.setWindowTitle(APP_NAME)
 
         try:
 
-            raw, base, metadata = read_image(path)
+            raw, base, metadata = read_image(
+                path
+            )
 
         except Exception as error:
 
-            self.raw = None
-            self.base = None
-            self.current_path = None
-
-            self.view.image_item.setPixmap(
-                QPixmap()
+            self.info.setPlainText(
+                "Ошибка открытия:\n"
+                + str(error)
             )
 
-            self.clear_marks()
+            if (
+                Path(path).suffix.lower()
+                in DCM_FORMATS
+            ):
 
-            QMessageBox.warning(
-                self,
-                "Ошибка открытия",
-                str(error)
-            )
+                answer = QMessageBox.question(
+                    self,
+                    "Ошибка открытия DICONDE",
+                    str(error)
+                    + "\n\nСоздать диагностический "
+                    + "TXT-файл?",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes
+                )
+
+                if answer == (
+                    QMessageBox.StandardButton.Yes
+                ):
+
+                    self.save_diagnostic(
+                        path
+                    )
+
+            else:
+
+                QMessageBox.warning(
+                    self,
+                    "Ошибка открытия",
+                    str(error)
+                )
 
             return
 
         self.raw = raw
         self.base = base
         self.current_path = path
-
-        self.clear_marks()
-
-        self.scale.setValue(0)
-
-        self.notes.clear()
-
-        for field in [
-            self.joint,
-            self.line,
-            self.diameter,
-            self.thickness,
-            self.welder,
-            self.report_number,
-            self.standard
-        ]:
-            field.clear()
 
         h, w = raw.shape
 
@@ -1042,21 +1672,36 @@ class DefectVision(QMainWindow):
         ]
 
         for key, value in metadata.items():
-            details.append(f"{key}: {value}")
+
+            details.append(
+                f"{key}: {value}"
+            )
 
         self.info.setPlainText(
             "\n".join(details)
         )
 
-        self.render_image(reset=True)
+        self.render_image(
+            reset=True
+        )
+
+        self.restore_record(path)
 
         self.setWindowTitle(
             f"{APP_NAME} — {Path(path).name}"
         )
 
         self.statusBar().showMessage(
-            f"Открыт: {Path(path).name}"
+            "Снимок открыт."
         )
+
+    # ======================================
+    # ОБРАБОТКА
+    # ======================================
+
+    def schedule_render(self, *args):
+
+        self.render_timer.start(100)
 
     def render_image(self, reset=False):
 
@@ -1084,16 +1729,25 @@ class DefectVision(QMainWindow):
                 (101, 101)
             )
 
-            strength = [0, 0.3, 0.6, 0.9][mode]
+            strength = [
+                0,
+                0.3,
+                0.6,
+                0.9
+            ][mode]
 
             img = (
                 img
-                - strength * (
-                    background - np.mean(background)
+                - strength
+                * (
+                    background
+                    - np.mean(background)
                 )
             )
 
-        img = np.clip(img, 0, 1)
+        img = np.clip(
+            img, 0, 1
+        )
 
         if self.clahe.isChecked():
 
@@ -1110,12 +1764,16 @@ class DefectVision(QMainWindow):
                 img16
             ).astype(np.float32) / 65535
 
-        sharp = self.sharpness.value() / 100
+        sharp = (
+            self.sharpness.value() / 100
+        )
 
         if sharp > 0:
 
             blurred = cv2.GaussianBlur(
-                img, (0, 0), 1.5
+                img,
+                (0, 0),
+                1.5
             )
 
             img = cv2.addWeighted(
@@ -1126,7 +1784,9 @@ class DefectVision(QMainWindow):
                 0
             )
 
-        img = np.clip(img, 0, 1)
+        img = np.clip(
+            img, 0, 1
+        )
 
         img = np.power(
             img,
@@ -1140,9 +1800,12 @@ class DefectVision(QMainWindow):
             + self.brightness.value() / 100
         )
 
-        img = np.clip(img, 0, 1)
+        img = np.clip(
+            img, 0, 1
+        )
 
         if self.negative.isChecked():
+
             img = 1 - img
 
         display = np.round(
@@ -1157,19 +1820,24 @@ class DefectVision(QMainWindow):
     def reset_filters(self):
 
         self.brightness.setValue(0)
+
         self.contrast.setValue(100)
+
         self.sharpness.setValue(0)
+
         self.noise.setValue(0)
+
         self.gamma.setValue(100)
 
         self.equalize.setCurrentIndex(0)
 
         self.negative.setChecked(False)
+
         self.clahe.setChecked(False)
 
         self.render_image()
 
-    def fit_image(self):
+    def view_fit(self):
 
         self.view.fit_image()
 
@@ -1189,13 +1857,19 @@ class DefectVision(QMainWindow):
         if 0 <= x < w and 0 <= y < h:
 
             self.pixel_label.setText(
-                f"X: {x}   Y: {y}   "
+                f"X: {x}  Y: {y}  "
                 f"GV: {self.raw[y, x]}"
             )
 
         else:
 
-            self.pixel_label.setText("GV: —")
+            self.pixel_label.setText(
+                "GV: —"
+            )
+
+    # ======================================
+    # ИЗМЕРЕНИЯ
+    # ======================================
 
     def toggle_ruler(self, enabled):
 
@@ -1223,7 +1897,9 @@ class DefectVision(QMainWindow):
 
     def add_measurement(self, distance):
 
-        self.distances.append(distance)
+        self.distances.append(
+            distance
+        )
 
         self.refresh_measurements()
 
@@ -1258,6 +1934,7 @@ class DefectVision(QMainWindow):
         self.view.clear_marks()
 
         self.distances.clear()
+
         self.anomaly_items.clear()
 
         self.measure_text.clear()
@@ -1266,80 +1943,124 @@ class DefectVision(QMainWindow):
             "Анализ не выполнен"
         )
 
+    # ======================================
+    # ПОИСК ИНДИКАЦИЙ
+    # ======================================
+
     def analyze(self):
 
         if self.raw is None:
+
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                "Сначала откройте снимок."
+            )
+
             return
 
         for item in self.anomaly_items:
 
-            if item.scene() is not None:
-                self.view.canvas.removeItem(item)
+            self.view.canvas.removeItem(
+                item
+            )
 
         self.anomaly_items.clear()
 
-        arr = self.raw.astype(np.float64)
+        try:
 
-        background = cv2.blur(
-            arr, (51, 51)
-        )
-
-        difference = np.abs(
-            arr - background
-        )
-
-        value_range = (
-            float(arr.max()) - float(arr.min())
-        )
-
-        threshold = (
-            value_range
-            * self.threshold.value() / 100
-        )
-
-        mask = (
-            difference > threshold
-        ).astype(np.uint8)
-
-        count, labels, stats, centers = (
-            cv2.connectedComponentsWithStats(mask)
-        )
-
-        objects = []
-
-        for index in range(1, count):
-
-            x, y, w, h, area = stats[index]
-
-            if 15 <= area <= 15000:
-
-                objects.append(
-                    (int(area), int(x), int(y),
-                     int(w), int(h))
-                )
-
-        objects.sort(reverse=True)
-
-        pen = QPen(
-            QColor("#ff5050")
-        )
-
-        pen.setWidth(2)
-        pen.setCosmetic(True)
-
-        for area, x, y, w, h in objects[:300]:
-
-            item = self.view.canvas.addRect(
-                x, y, w, h, pen
+            arr = self.raw.astype(
+                np.float64
             )
 
-            self.anomaly_items.append(item)
+            background = cv2.blur(
+                arr,
+                (51, 51)
+            )
 
-        self.result.setText(
-            f"Контрастных областей: {len(objects)}.\n"
-            f"Отображено: {min(300, len(objects))}.\n"
-            "Требуется проверка оператором."
-        )
+            difference = np.abs(
+                arr - background
+            )
+
+            value_range = (
+                float(arr.max())
+                - float(arr.min())
+            )
+
+            threshold = (
+                value_range
+                * self.threshold.value()
+                / 100
+            )
+
+            mask = (
+                difference > threshold
+            ).astype(np.uint8)
+
+            count, labels, stats, centers = (
+                cv2.connectedComponentsWithStats(
+                    mask
+                )
+            )
+
+            objects = []
+
+            for index in range(1, count):
+
+                x, y, w, h, area = (
+                    stats[index]
+                )
+
+                if 15 <= area <= 15000:
+
+                    objects.append(
+                        (
+                            int(area),
+                            int(x),
+                            int(y),
+                            int(w),
+                            int(h)
+                        )
+                    )
+
+            objects.sort(
+                reverse=True
+            )
+
+            pen = QPen(
+                QColor("#ff5050")
+            )
+
+            pen.setWidth(2)
+            pen.setCosmetic(True)
+
+            for area, x, y, w, h in objects[:300]:
+
+                item = self.view.canvas.addRect(
+                    x, y, w, h, pen
+                )
+
+                self.anomaly_items.append(
+                    item
+                )
+
+            self.result.setText(
+                f"Контрастных областей: {len(objects)}.\n"
+                f"Отображено: {min(300, len(objects))}.\n"
+                "Требуется проверка специалистом."
+            )
+
+        except Exception as error:
+
+            QMessageBox.warning(
+                self,
+                "Ошибка анализа",
+                str(error)
+            )
+
+    # ======================================
+    # АВТОИМПОРТ
+    # ======================================
 
     def select_folder(self):
 
@@ -1348,21 +2069,26 @@ class DefectVision(QMainWindow):
             "Выберите папку экспорта Дисофт64"
         )
 
-        if folder:
+        if not folder:
+            return
 
-            self.watch_folder = folder
+        self.watch_folder = folder
 
-            self.file_states.clear()
-            self.imported.clear()
-            self.failed.clear()
+        self.file_states.clear()
 
-            self.watch_label.setText(
-                "Автоимпорт: включён"
-            )
+        self.imported.clear()
 
-            self.watch_label.setToolTip(folder)
+        self.failed.clear()
 
-            self.check_folder()
+        self.watch_label.setText(
+            "Автоимпорт: ВКЛ"
+        )
+
+        self.watch_label.setToolTip(
+            folder
+        )
+
+        self.check_folder()
 
     def stop_watch(self):
 
@@ -1379,7 +2105,9 @@ class DefectVision(QMainWindow):
 
         try:
 
-            folder = Path(self.watch_folder)
+            folder = Path(
+                self.watch_folder
+            )
 
             for path in folder.iterdir():
 
@@ -1389,7 +2117,9 @@ class DefectVision(QMainWindow):
                 if path.suffix.lower() not in FORMATS:
                     continue
 
-                key = str(path.resolve())
+                key = str(
+                    path.resolve()
+                )
 
                 stat = path.stat()
 
@@ -1401,13 +2131,21 @@ class DefectVision(QMainWindow):
                 if signature[0] == 0:
                     continue
 
-                if self.imported.get(key) == signature:
+                if (
+                    self.imported.get(key)
+                    == signature
+                ):
                     continue
 
-                if self.failed.get(key) == signature:
+                if (
+                    self.failed.get(key)
+                    == signature
+                ):
                     continue
 
-                previous = self.file_states.get(key)
+                previous = self.file_states.get(
+                    key
+                )
 
                 self.file_states[key] = signature
 
@@ -1437,15 +2175,19 @@ class DefectVision(QMainWindow):
                         )
 
                     self.statusBar().showMessage(
-                        f"Импортирован снимок: {path.name}"
+                        f"Импортирован: {path.name}"
                     )
 
                 except Exception:
 
                     self.failed[key] = signature
 
+                    self.add_file(key)
+
                     self.statusBar().showMessage(
-                        f"Ошибка чтения: {path.name}"
+                        "Ошибка чтения: "
+                        + path.name
+                        + ". Доступна диагностика."
                     )
 
         except OSError as error:
@@ -1453,6 +2195,10 @@ class DefectVision(QMainWindow):
             self.statusBar().showMessage(
                 f"Папка недоступна: {error}"
             )
+
+    # ======================================
+    # ПРЕДВАРИТЕЛЬНОЕ ЗАКЛЮЧЕНИЕ
+    # ======================================
 
     def export_pdf(self):
 
@@ -1476,53 +2222,79 @@ class DefectVision(QMainWindow):
         if not path:
             return
 
-        if not path.lower().endswith(".pdf"):
+        if not path.lower().endswith(
+            ".pdf"
+        ):
+
             path += ".pdf"
 
         def esc(value):
 
             return html.escape(
                 str(value)
-            ).replace("\n", "<br>")
+            ).replace(
+                "\n", "<br>"
+            )
 
         fields = [
-            ("Номер заключения",
-             self.report_number.text()),
-
-            ("Линия трубопровода",
-             self.line.text()),
-
-            ("Сварное соединение",
-             self.joint.text()),
-
-            ("Диаметр, мм",
-             self.diameter.text()),
-
-            ("Толщина стенки, мм",
-             self.thickness.text()),
-
-            ("Клеймо сварщика",
-             self.welder.text()),
-
-            ("Норматив оценки",
-             self.standard.text()),
-
-            ("Исходный снимок",
-             Path(self.current_path).name),
-
-            ("Масштаб",
-             f"{self.scale.value():.6f} мм/px"
-             if self.scale.value() > 0
-             else "Не задан"),
-
-            ("Измерения",
-             self.measure_text.toPlainText()),
-
-            ("Результат поиска",
-             self.result.text()),
-
-            ("Описание оператора",
-             self.notes.toPlainText())
+            (
+                "Дата",
+                datetime.now().strftime(
+                    "%d.%m.%Y"
+                )
+            ),
+            (
+                "Номер заключения",
+                self.report_number.text()
+            ),
+            (
+                "Линия трубопровода",
+                self.line.text()
+            ),
+            (
+                "Номер соединения",
+                self.joint.text()
+            ),
+            (
+                "Диаметр",
+                self.diameter.text()
+            ),
+            (
+                "Толщина стенки",
+                self.thickness.text()
+            ),
+            (
+                "Клеймо сварщика",
+                self.welder.text()
+            ),
+            (
+                "Оценка по НД",
+                self.standard.text()
+            ),
+            (
+                "Снимок",
+                Path(self.current_path).name
+            ),
+            (
+                "Калибровка",
+                (
+                    f"{self.scale.value():.6f} мм/px"
+                    if self.scale.value() > 0
+                    else "Не задана"
+                )
+            ),
+            (
+                "Измерения",
+                self.measure_text.toPlainText()
+            ),
+            (
+                "Экспериментальный поиск",
+                self.result.text()
+            ),
+            (
+                "Описание оператором",
+                self.notes.toPlainText()
+            )
         ]
 
         rows = ""
@@ -1536,57 +2308,94 @@ class DefectVision(QMainWindow):
                 "</tr>"
             )
 
-        document = QTextDocument()
+        try:
 
-        document.setHtml(
-            f"""
-            <h2>ПРОЕКТ ЗАКЛЮЧЕНИЯ</h2>
-            <h3>Радиографический контроль</h3>
+            document = QTextDocument()
 
-            <p><b>DefectVision NDT PRO</b></p>
+            document.setHtml(
+                f"""
+                <h2>ПРОЕКТ ЗАКЛЮЧЕНИЯ</h2>
 
-            <table border="1"
-                   cellspacing="0"
-                   cellpadding="6"
-                   width="100%">
-                {rows}
-            </table>
+                <h3>
+                Радиографический контроль
+                сварных соединений
+                </h3>
 
-            <p>
-            Автоматически найденные области
-            не являются подтверждёнными дефектами.
-            </p>
+                <p>DefectVision NDT PRO 1.2</p>
 
-            <p>
-            Нормативная оценка автоматически
-            не выполнялась.
-            </p>
+                <table border="1"
+                       cellspacing="0"
+                       cellpadding="6"
+                       width="100%">
+                    {rows}
+                </table>
 
-            <p>
-            Решение специалиста: ________________
-            </p>
+                <p>
+                Автоматически выделенные области
+                не являются подтверждёнными дефектами.
+                </p>
 
-            <p>
-            Дефектоскопист: _____________________
-            </p>
+                <p>
+                Автоматическая нормативная оценка
+                не выполнялась.
+                </p>
 
-            <p>
-            Подпись: __________ Дата: __________
-            </p>
-            """
-        )
+                <p>
+                Решение специалиста:
+                ____________________________
+                </p>
 
-        writer = QPdfWriter(path)
-        writer.setResolution(96)
+                <p>
+                Контроль произвёл:
+                ____________________________
+                </p>
 
-        document.print_(writer)
+                <p>
+                Заключение выдал:
+                ____________________________
+                </p>
 
-        QMessageBox.information(
-            self,
-            APP_NAME,
-            "Проект заключения сохранён."
-        )
+                <p>
+                Подпись: ____________________
+                </p>
+                """
+            )
 
+            writer = QPdfWriter(path)
+
+            writer.setResolution(96)
+
+            document.print_(writer)
+
+            del writer
+
+            if (
+                not Path(path).exists()
+                or Path(path).stat().st_size == 0
+            ):
+
+                raise OSError(
+                    "PDF не был записан."
+                )
+
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                "Проект заключения сохранён."
+            )
+
+        except Exception as error:
+
+            QMessageBox.warning(
+                self,
+                "Ошибка сохранения PDF",
+                str(error)
+            )
+
+
+# ==========================================
+# ЗАПУСК ПРОГРАММЫ
+# ==========================================
 
 if __name__ == "__main__":
 
