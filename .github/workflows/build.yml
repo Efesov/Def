@@ -1,0 +1,54 @@
+name: Build DefectVision Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Download project
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PySide6
+          pip install numpy
+          pip install opencv-python-headless
+          pip install pydicom
+          pip install tifffile
+          pip install imagecodecs
+          pip install pylibjpeg
+          pip install pylibjpeg-libjpeg
+          pip install pylibjpeg-openjpeg
+          pip install pyinstaller
+
+      - name: Check source code
+        run: |
+          python -m py_compile DefectVision.py
+
+      - name: Build EXE
+        shell: cmd
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed --name DefectVision_PRO --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs DefectVision.py
+
+      - name: Upload Windows application
+        uses: actions/upload-artifact@v4
+        with:
+          name: DefectVision-Windows-x64
+          path: dist/DefectVision_PRO.exe
+          if-no-files-found: error
