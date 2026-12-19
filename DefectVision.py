@@ -140,7 +140,7 @@ def read_image(path):
                 "Многокадровые DICOM пока не поддерживаются."
             )
 
-                pixel_tags = (
+            pixel_tags = (
             "PixelData",
             "FloatPixelData",
             "DoubleFloatPixelData"
