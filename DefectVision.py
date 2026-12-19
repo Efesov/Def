@@ -140,6 +140,120 @@ def read_image(path):
                 "Многокадровые DICOM пока не поддерживаются."
             )
 
+                pixel_tags = (
+            "PixelData",
+            "FloatPixelData",
+            "DoubleFloatPixelData"
+        )
+
+        if not any(tag in ds for tag in pixel_tags):
+
+            report = []
+
+            report.append(
+                "DEFECTVISION NDT PRO — диагностика DICONDE"
+            )
+
+            report.append(
+                "Размер файла: "
+                f"{os.path.getsize(path) / 1048576:.3f} МБ"
+            )
+
+            report.append(
+                "Строки: "
+                f"{getattr(ds, 'Rows', 'нет')}"
+            )
+
+            report.append(
+                "Столбцы: "
+                f"{getattr(ds, 'Columns', 'нет')}"
+            )
+
+            report.append(
+                "Разрядность: "
+                f"{getattr(ds, 'BitsAllocated', 'нет')}"
+            )
+
+            report.append(
+                "Кадров: "
+                f"{getattr(ds, 'NumberOfFrames', 'не указан')}"
+            )
+
+            report.append(
+                "SOP Class UID: "
+                f"{getattr(ds, 'SOPClassUID', 'нет')}"
+            )
+
+            report.append(
+                "Transfer Syntax UID: "
+                f"{getattr(ds.file_meta, 'TransferSyntaxUID', 'нет')}"
+            )
+
+            report.append("")
+            report.append("СТРУКТУРА ТЕГОВ:")
+            report.append("")
+
+            def inspect_dataset(dataset, level=0):
+
+                if level > 12:
+                    return
+
+                for elem in dataset:
+
+                    prefix = "  " * level
+
+                    line = (
+                        f"{prefix}{elem.tag} "
+                        f"VR={elem.VR} "
+                        f"{elem.name}"
+                    )
+
+                    if elem.VR == "SQ":
+
+                        report.append(
+                            line +
+                            f" — элементов: {len(elem.value)}"
+                        )
+
+                        for child in elem.value:
+                            inspect_dataset(
+                                child, level + 1
+                            )
+
+                    elif isinstance(
+                        elem.value,
+                        (bytes, bytearray)
+                    ):
+
+                        report.append(
+                            line +
+                            f" — {len(elem.value)} байт"
+                        )
+
+                    else:
+
+                        report.append(line)
+
+            inspect_dataset(ds)
+
+            diagnostic_path = (
+                Path.home()
+                / "DefectVision_Diagnostic.txt"
+            )
+
+            diagnostic_path.write_text(
+                "\n".join(report),
+                encoding="utf-8"
+            )
+
+            raise ValueError(
+                "Стандартные пиксельные данные "
+                "не обнаружены.\n\n"
+                "Создан диагностический отчёт:\n"
+                f"{diagnostic_path}\n\n"
+                "Требуется проверка формата DICONDE."
+            )
+
         raw = ds.pixel_array.copy()
 
         photo = str(
