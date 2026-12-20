@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.3.1 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.3.2 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import math
@@ -34,7 +34,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3.1"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3.2"
 FILTERS = [
     "Без усиления",
     "Локальный контраст",
@@ -198,6 +198,62 @@ def render_filtered(mode, strength, *args):
     if mode in (4, 5):
         return weld_view(*args[:4], base, mode, strength)
     return enhance(base, mode, strength)
+
+
+def _feature_weight(plane, minimum):
+    """Protect local extrema and edges relative to nearby high frequency variation."""
+    low = cv2.GaussianBlur(plane, (17, 17), 2.45)
+    diff = cv2.absdiff(plane, low)
+    # Winsorize before estimating background fluctuations near isolated points.
+    rough = cv2.blur(diff, (21, 21))
+    sigma = cv2.blur(np.minimum(diff, rough * 2.35), (21, 21))
+    sigma = np.maximum(sigma * 1.28, minimum)
+    # An isolated bright/dark point may be just one pixel wide.
+    peak = diff / sigma
+    sm = cv2.GaussianBlur(plane, (5, 5), 0.8)
+    gx = cv2.Sobel(sm, cv2.CV_32F, 1, 0, scale=0.125)
+    gy = cv2.Sobel(sm, cv2.CV_32F, 0, 1, scale=0.125)
+    grad = cv2.magnitude(gx, gy)
+    avg = cv2.blur(grad, (21, 21))
+    score = np.maximum(peak, grad / np.maximum(1.38 * avg, minimum))
+    protection = np.clip((score - 1.35) / 1.5, 0.0, 1.0)
+    protection *= protection * (3.0 - 2.0 * protection)
+    return protection, low
+
+
+def suppress_grain(image, raw, amount):
+    """Optional final display pass. No frame averaging or interpolation between exposures."""
+    if not amount:
+        return image
+    if image.shape != raw.shape or image.ndim != 2 or image.dtype != np.uint8:
+        raise ValueError("Неверная геометрия или тип изображения")
+    height, width = image.shape
+    out = np.empty_like(image)
+    # Halo exceeds the combined support of smoothing, noise estimate and dilation.
+    pad = 36
+    mix = 0.85 * min(100, max(0, int(amount))) / 100.0
+    for y in range(0, height, 640):
+        for x in range(0, width, 1536):
+            top, left = max(0, y - pad), max(0, x - pad)
+            bottom, right = min(height, y + 640), min(width, x + 1536)
+            block = np.s_[top : bottom + pad, left : right + pad]
+            src = image[block].astype(np.float32)
+            guard, _ = _feature_weight(raw[block].astype(np.float32), 1.0e-10)
+            visible, low = _feature_weight(src, 0.65)
+            guard = np.maximum(guard, visible)
+            guard = np.maximum(guard, 0.35 * cv2.dilate(guard, None))
+            # Bound every correction in display levels, never rewrite the source.
+            delta = np.clip(low - src, -18.0, 18.0) * (1.0 - guard) * mix
+            dst = np.clip(np.rint(src + delta), 0, 255).astype(np.uint8)
+            out[y:bottom, x:right] = dst[
+                y - top : bottom - top, x - left : right - left
+            ]
+    return out
+
+
+def render_quiet(amount, mode, strength, *args):
+    normal = render_filtered(mode, strength, *args)
+    return suppress_grain(normal, args[0], amount)
 
 
 def number(v):
@@ -460,7 +516,7 @@ class RedUsersLab153(cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.3.1 · Шов · Industrial Digital Radiography"
+            "RedUsersLab 1.5.3.2 · Шов · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -667,7 +723,7 @@ class RedUsersLab153(cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3.1</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3.2</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -886,6 +942,26 @@ class RedUsersLab153(cards.RedUsersLab152):
         shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
         shortcut.activated.connect(self.toggle_focus)
         self.shortcuts.append(shortcut)
+        quiet = QHBoxLayout()
+        self.quiet_button = QPushButton("Зерно ↓")
+        self.quiet_button.setCheckable(True)
+        self.quiet_button.setToolTip(
+            "Ctrl+Shift+N — адаптивное подавление зерна. Слабые детали могут сгладиться. Для сверки удерживайте пробел на снимке."
+        )
+        self.quiet_power = QSlider(Qt.Orientation.Horizontal)
+        self.quiet_power.setRange(1, 100)
+        self.quiet_value = QLabel()
+        self.quiet_power.setToolTip(
+            "Сила дополнительного фильтра. Работает отдельно от шумоподавления профиля."
+        )
+        for item in (self.quiet_button, self.quiet_power, self.quiet_value):
+            quiet.addWidget(item)
+        proc.insertLayout(5, quiet)
+        self.quiet_button.toggled.connect(self.quiet_changed)
+        self.quiet_power.valueChanged.connect(self.quiet_changed)
+        key = QShortcut(QKeySequence("Ctrl+Shift+N"), self)
+        key.activated.connect(self.quiet_button.click)
+        self.shortcuts.append(key)
         self.sync_focus()
         proc.setSpacing(5)
         self.statusBar().showMessage(
@@ -1255,11 +1331,40 @@ class RedUsersLab153(cards.RedUsersLab152):
                 f"ΔGV  {number(delta)}    ·    Контраст  {text}\nCNR (A/B)  {display}"
             )
 
+    def sync_quiet(self):
+        fr = self.current_record() if self.raw is not None else None
+        enabled = bool(fr and fr.get("quiet_on", False))
+        amount = int((fr or {}).get("quiet_power", 30))
+        for widget, value, setter in (
+            (self.quiet_button, enabled, self.quiet_button.setChecked),
+            (self.quiet_power, amount, self.quiet_power.setValue),
+        ):
+            old = widget.blockSignals(True)
+            setter(value)
+            widget.blockSignals(old)
+        self.quiet_button.setEnabled(fr is not None)
+        self.quiet_power.setEnabled(enabled)
+        self.quiet_value.setText(
+            f"{self.quiet_power.value()} %" if enabled else "выкл."
+        )
+
+    def quiet_changed(self, *args):
+        fr = self.current_record()
+        if self.raw is None or fr is None:
+            return
+        fr["quiet_on"] = self.quiet_button.isChecked()
+        fr["quiet_power"] = self.quiet_power.value()
+        self.sync_quiet()
+        self.queue_render()
+        if self.sender() is self.quiet_button:
+            self.view.setFocus()
+
     def sync_focus(self):
         if not hasattr(self, "focus_mode"):
             return
         ready = self.raw is not None and self.current_record() is not None
         mode = self.filter_mode.currentIndex()
+        self.sync_quiet()
         self.focus_mode.setEnabled(ready)
         self.focus_mode.setCurrentIndex(mode)
         self.focus_power.blockSignals(True)
@@ -1290,6 +1395,7 @@ class RedUsersLab153(cards.RedUsersLab152):
     def apply_profile(self, name):
         if name == "Оригинал" and hasattr(self, "filter_mode"):
             self.filter_mode.setCurrentIndex(0)
+            self.quiet_button.setChecked(False)
         super().apply_profile(name)
 
     def filter_changed(self, *args):
@@ -1310,7 +1416,10 @@ class RedUsersLab153(cards.RedUsersLab152):
             fr = self.current_record() or {}
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
-            if mode in (1, 2, 3, 4, 5) and strength:
+            if fr.get("quiet_on"):
+                arguments = (fr.get("quiet_power", 30), mode, strength, *arguments)
+                function = render_quiet
+            elif mode in (1, 2, 3, 4, 5) and strength:
                 arguments = (mode, strength, *arguments)
                 function = render_filtered
         return super().submit(function, arguments, success, failure, background)
@@ -1324,6 +1433,12 @@ class RedUsersLab153(cards.RedUsersLab152):
             if mode in (1, 2, 3, 4, 5) and strength:
                 self.title_label.setText(
                     self.title_label.text() + f"  ·  {FILTERS[mode]} {strength}%"
+                )
+
+            if fr.get("quiet_on"):
+                self.title_label.setText(
+                    self.title_label.text()
+                    + f"  ·  Зерно ↓ {fr.get('quiet_power',30)}%"
                 )
 
 
