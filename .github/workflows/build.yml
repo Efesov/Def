@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.3.6 Windows x64
+name: Build RedUsersLab 1.5.3.7 Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py", "IndicationReview.py") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py IndicationReview.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools"
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, IndicationReview"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -419,6 +419,25 @@ jobs:
               assert not errors,errors
               print('GV, contrast and enhancement checks passed.')
               print("Defect cards and ruler tests passed")
+              import IndicationReview as ir
+              review = window.review
+              review.toggle.click()
+              window.hint_key += 1
+              window.view.mark_kind = 1
+              window.view.suggestions = [(9,11,7,9),(30,12,8,7),(50,20,7,7)]
+              review.sync()
+              review.klass.setCurrentIndex(1)
+              review.accept.click()
+              review.next.click()
+              review.reject.click()
+              frames, labels = ir.manifest(window)
+              assert len(labels)==2 and labels[0]['class_code']=='Aa'
+              assert labels[0]['bbox']==[9,11,16,20] and labels[1]['status']=='negative'
+              assert ir.export_file(root/'reviews.json',window.path,window.stamp,frames,labels)==2
+              review.clear.click()
+              assert len(ir.manifest(window)[1])==1
+              review.toggle.click()
+              print('Candidate review checks passed.')
               assert path.read_bytes() == original and xlsx.read_bytes() == before
               assert window.close()
               window.pool.shutdown(wait=True)
@@ -449,11 +468,13 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.3.6 | Industrial Digital Radiography
+          RedUsersLab 1.5.3.7 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
-          Manual boundaries are stored per exposure. Pink marks are unverified candidates.
+          Manual boundaries are stored per exposure. Review mode stores human decisions separately.
+          Review mode: left-click to select, right-click to decide. Export labels as JSON.
+          Outside review mode, pink rings are unverified candidates.
           Orange boxes outline edge signals. Blue boxes show central signals.
           Search sensitivity changes the number of candidates. Review all exposures manually.
           Ctrl+W toggles approximate weld search bands. Verify each overlay manually.
@@ -484,7 +505,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.3.6-Windows-x64
+          name: RedUsersLab-1.5.3.7-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
