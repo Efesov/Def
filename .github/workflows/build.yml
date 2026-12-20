@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.3.2 Windows x64
+name: Build RedUsersLab 1.5.3.3 Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,7 +40,27 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools"
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion"
+
+      - name: Test automatic weld search
+        shell: pwsh
+        run: |
+          @'
+          import numpy as np
+          import WeldRegion as wr
+          y,x=np.indices((240,640))
+          raw=(20000-9000*np.exp(-((y-100-.07*x)/14)**2)).astype('uint16')
+          raw.setflags(write=False)
+          for vertical, a in [(False,raw),(True,raw.T)]:
+              direction,tracks=wr.locate(a,'MONOCHROME1')
+              assert direction==vertical and len(tracks)==1
+              u,v,r=tracks[0]
+              assert np.max(np.abs(v-100-.07*u))<5 and r>0
+          assert wr.locate(np.ones_like(raw),'MONOCHROME1') is None
+          assert wr.locate(np.random.default_rng(42).normal(size=raw.shape),'MONOCHROME1') is None
+          print("Weld region checks passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test image processing
         shell: pwsh
@@ -405,10 +425,12 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.3.2 | Industrial Digital Radiography
+          RedUsersLab 1.5.3.3 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
+          Ctrl+W toggles approximate weld search bands. Verify each overlay manually.
+          Ctrl+Shift+W zooms to detected bands. F4 fits the entire frame.
           Ctrl+G opens raw GV profiles, A/B contrast and display filters.
           Ctrl+Shift+N toggles adaptive grain suppression per exposure.
           Ctrl+E toggles display enhancement. Verify with original (hold Space).
@@ -435,7 +457,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.3.2-Windows-x64
+          name: RedUsersLab-1.5.3.3-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
