@@ -83,7 +83,7 @@ def branches(a, geom):
     return tracks
 
 
-def stripe(a):
+def stripe(a, wide=False):
     # Search for a persistent ridge across many columns, allowing tilt and curvature.
     h, w = a.shape
     if w < h * 0.72:
@@ -93,7 +93,7 @@ def stripe(a):
         a, (max(1, round(w / scale)), round(h / scale)), interpolation=cv2.INTER_AREA
     )
     m, n = z.shape
-    k = max(3, round(0.10 * min(m, n)))
+    k = max(3, round((0.06 if wide else 0.10) * min(m, n)))
     smooth = cv2.GaussianBlur(np.log(z + 0.025), (0, 0), k * 0.2)
     response = 0.5 * (np.roll(smooth, k, 0) + np.roll(smooth, -k, 0)) - smooth
     response[:k] = response[-k:] = 0
@@ -103,16 +103,18 @@ def stripe(a):
         shift = np.rint((x - n / 2) * slope).astype(int)
         indices = np.arange(m)[:, None] + shift
         values = response[np.clip(indices, 0, m - 1), x]
-        votes = np.minimum(0.28, np.maximum(0, values - 0.038)).mean(1)
+        votes = np.minimum(
+            0.07 if wide else 0.28, np.maximum(0, values - (0.018 if wide else 0.038))
+        ).mean(1)
         score = float(votes.max())
         if best is None or score > best[0]:
             best = score, shift + votes.argmax()
     score, line = best
-    if score < 0.026:
+    if score < (0.022 if wide else 0.026):
         return None
     ys = np.clip(line + np.arange(-k // 2, k // 2 + 1)[:, None], 0, m - 1)
     peaks = ys[response[ys, x].argmax(0), x]
-    keep = response[peaks, x] > 0.055
+    keep = response[peaks, x] > (0.031 if wide else 0.055)
     for _ in range(3):
         if keep.sum() < n * 0.26:
             return None
@@ -124,8 +126,14 @@ def stripe(a):
     start, end = max(runs(support), key=lambda p: p[1] - p[0], default=(0, 0))
     if end - start < n * 0.26:
         return None
-    u = np.linspace(max(0, start - k * 0.45), min(n - 1, end + k * 0.45), 64)
-    return score, [(u * w / n, (np.polyval(fit, u) + 0.5) * h / m, k * 0.97 * h / m)]
+    if wide and end - start < 0.65 * n:
+        return None
+    if (wide or end - start > 0.90 * n) and keep.mean() > 0.68:
+        start, end = 0, n
+    u = np.linspace(max(0, start - k * 0.45), min(n, end + k * 0.45), 64)
+    return score, [
+        (u * w / n, (np.polyval(fit, u) + 0.5) * h / m, 0.097 * min(m, n) * h / m)
+    ]
 
 
 def locate(raw, photo):
@@ -153,6 +161,10 @@ def locate(raw, photo):
             if pair:
                 choices.append((1 + geom[0], vertical, pair))
         single = stripe(b)
+        if b.shape[1] > 1.45 * b.shape[0] and (
+            not single or np.ptp(single[1][0][0]) < 0.62 * b.shape[1]
+        ):
+            single = stripe(b, True) or single
         if single:
             choices.append((single[0], vertical, single[1]))
     if not choices:
