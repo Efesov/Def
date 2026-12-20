@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.3.3 Windows x64
+name: Build RedUsersLab 1.5.3.4 Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion"
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -58,6 +58,16 @@ jobs:
               assert np.max(np.abs(v-100-.07*u))<5 and r>0
           assert wr.locate(np.ones_like(raw),'MONOCHROME1') is None
           assert wr.locate(np.random.default_rng(42).normal(size=raw.shape),'MONOCHROME1') is None
+          import WeldTools as wt
+          z=wr.locate(raw,"MONOCHROME1")
+          edited=wt.arrays(wt.pack(z))
+          m=wt.mask(raw.shape,edited,1.0)
+          src=np.full(raw.shape,41,np.uint8)
+          out=wt.local_image(np.full_like(src,215),src,edited,1.)
+          assert np.all(out[m==0]==41) and out.max()==215
+          np.testing.assert_array_equal(m.T,wt.mask(raw.T.shape,(True,edited[1]),1.))
+          for mode in (1,2,3):
+              assert len(wt.screen(raw,"MONOCHROME1",edited,1.,mode))<=24
           print("Weld region checks passed.")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -425,10 +435,11 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.3.3 | Industrial Digital Radiography
+          RedUsersLab 1.5.3.4 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
+          Manual boundaries are stored per exposure. Pink marks are unverified candidates.
           Ctrl+W toggles approximate weld search bands. Verify each overlay manually.
           Ctrl+Shift+W zooms to detected bands. F4 fits the entire frame.
           Ctrl+G opens raw GV profiles, A/B contrast and display filters.
@@ -457,7 +468,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.3.3-Windows-x64
+          name: RedUsersLab-1.5.3.4-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
