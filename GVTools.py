@@ -1,523 +1,1667 @@
-"""RedUsersLab 1.5.3.6 · © Алексей Ефесов. Interactive weld bands and visual screening."""
+"""RedUsersLab 1.5.3.6 — raw GV profiles, region contrast and display filters."""
 
+import csv
+import math
+import sys
+from pathlib import Path
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QPointF
-from PySide6.QtGui import QTransform, QPen, QColor
-from PySide6.QtWidgets import (
-    QPushButton,
-    QComboBox,
-    QCheckBox,
-    QHBoxLayout,
-    QWidget,
-    QVBoxLayout,
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal
+from PySide6.QtGui import (
+    QColor,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QShortcut,
+    QTransform,
 )
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDockWidget,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+import WeldRegion
+import WeldTools
+import DefectVision as dv
+import RedUsersLab as archive
+import DefectCards as cards
+
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3.6"
+FILTERS = [
+    "Без усиления",
+    "Локальный контраст",
+    "Мелкие детали",
+    "Снижение шума",
+    "Шов · обзор",
+    "Шов · детали",
+]
+COLORS = ("#47dfcf", "#ffbf69")
+CENTER = Qt.AlignmentFlag.AlignCenter
 
 
-def arrays(result):
-    if not result:
-        return None
-    vertical, tracks = result
-    return bool(vertical), [
-        (
-            np.asarray(x, float),
-            np.asarray(y, float),
-            np.broadcast_to(r, np.shape(y)).astype(float),
-        )
-        for x, y, r in tracks
-    ]
+SIZES = ((20, 55), (55, 20), (15, 15))
+WIDTHS = (1, 11, 21)
 
 
-def pack(result):
-    vertical, tracks = arrays(result)
-    return [vertical, [[v.tolist() for v in group] for group in tracks]]
+def snr_raw(raw, x, y, width, height):
+    """Diagnostic raw GV statistics. No detector response linearization."""
+    if (width, height) not in SIZES or not (
+        0 <= x <= raw.shape[1] - width and 0 <= y <= raw.shape[0] - height
+    ):
+        raise ValueError("Рамка выходит за границы кадра")
+    area = raw[y : y + height, x : x + width].astype(np.float64)
+    mean = float(area.mean())
+    sigma = float(area.std())
+    rows = area.T if width > height else area
+    spread = rows.std(axis=1)
+    median = (
+        float(np.median(rows.mean(axis=1) / spread)) if np.all(spread > 0) else None
+    )
+    return mean, sigma, mean / sigma if sigma > 0 else None, median
 
 
-def mask(shape, tracks, width):
-    canvas = np.zeros(shape, np.uint8)
-    if tracks:
-        vertical, groups = arrays(tracks)
-        for x, y, r in groups:
-            u = np.r_[x, x[::-1]]
-            v = np.r_[y - r * width, (y + r * width)[::-1]]
-            points = np.column_stack((v, u) if vertical else (u, v))
-            cv2.fillPoly(canvas, [np.rint(points).astype(np.int32)], 255)
-    return canvas
+def profile(raw, line, width=1):
+    """Sample raw pixels using the same floor convention as the image cursor."""
+    x, y, a, b = map(float, line)
+    length = math.hypot(a - x, b - y)
+    h, w = raw.shape
+    if not (0 <= x < w and 0 <= a < w and 0 <= y < h and 0 <= b < h and length > 0):
+        raise ValueError("Линия вне кадра или нулевой длины")
+    n = math.ceil(length) + 1
+    xs = np.floor(np.linspace(x, a, n)).astype(np.intp)
+    ys = np.floor(np.linspace(y, b, n)).astype(np.intp)
+    if width not in WIDTHS:
+        raise ValueError("Недопустимая ширина полосы")
+    g = raw[ys, xs].astype(np.float64)
+    if width > 1:
+        counts = np.ones(n, dtype=int)
+        xx = np.linspace(x, a, n)
+        yy = np.linspace(y, b, n)
+        for k in range(-(width // 2), width // 2 + 1):
+            if k == 0:
+                continue
+            u = np.floor(xx - k * (b - y) / length).astype(np.intp)
+            v = np.floor(yy + k * (a - x) / length).astype(np.intp)
+            valid = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+            g[valid] += raw[v[valid], u[valid]]
+            counts += valid
+        g /= counts
+    return np.linspace(0, length, n), xs, ys, g
 
 
-def local_image(view, original, tracks, width):
-    region = mask(original.shape, tracks, width)
-    if not region.any():
-        return original.copy()
-    # Transition lies entirely inside the contour. Outside is byte-identical.
-    distance = cv2.distanceTransform(region, cv2.DIST_L2, 3)
-    alpha = np.minimum(distance / 6.0, 1.0)
-    return np.rint(original + alpha * (view.astype(np.float32) - original)).astype(
-        np.uint8
+def region_stats(raw, rect):
+    x, y, a, b = map(int, rect)
+    if not (0 <= x < a <= raw.shape[1] and 0 <= y < b <= raw.shape[0]):
+        raise ValueError("Выделите прямоугольник в пределах кадра")
+    area = raw[y:b, x:a]
+    return (
+        area.size,
+        float(np.mean(area, dtype=np.float64)),
+        float(np.std(area, dtype=np.float64)),
     )
 
 
-def _compact(a, inside, sensitivity):
-    # Estimate scatter separately from the smooth local background.
-    low = cv2.GaussianBlur(a, (0, 0), 1.05)
-    hp = np.abs(a - low)
-    rough = cv2.blur(hp, (25, 25))
-    noise = cv2.blur(np.minimum(hp, rough * 2.7), (25, 25)) * 1.42
-    floor = max(float(np.median(noise[inside])) * 0.4, 1e-8)
-    noise = np.maximum(noise, floor)
-    cutoff = (5.4, 3.8, 3.3)[sensitivity]
-    candidates = []
-    for sigma in (1.05, 2.1, 3.8):
-        core = low if sigma == 1.05 else cv2.GaussianBlur(a, (0, 0), sigma)
-        response = core - cv2.GaussianBlur(a, (0, 0), sigma * 2.8)
-        texture = cv2.blur(np.abs(response), (49, 49))
-        contrast = np.maximum(noise, texture * (1.05 + sigma * 0.055))
-        peaks = (response == cv2.dilate(response, np.ones((5, 5), np.uint8))) & inside
-        radius = int(round(sigma * 3.4))
-        peaks &= response > noise * cutoff * 0.42
-        peaks[:radius] = peaks[-radius:] = False
-        peaks[:, :radius] = peaks[:, -radius:] = False
-        y, x = np.nonzero(peaks)
-        if not len(y):
-            continue
-        # Compare the centre to 16 points, pairing opposite directions to reject ramps.
-        ring = []
-        for theta in np.arange(16) * np.pi / 8:
-            ring.append(
-                core[
-                    y + round(radius * np.sin(theta)), x + round(radius * np.cos(theta))
-                ]
+def contrast(a, b):
+    delta = a[1] - b[1]
+    return delta, 100 * abs(delta) / abs(b[1]) if b[1] else None
+
+
+def cnr(a, b):
+    """Descriptive two-ROI metric using population standard deviation of B."""
+    if b[0] < 2 or b[2] <= 0:
+        return None
+    return abs(a[1] - b[1]) / b[2]
+
+
+def enhance(image, mode, strength):
+    """Display-only processing after the engine's windowing. Never write into source."""
+    if not mode or not strength:
+        return image
+    alpha = strength / 100.0
+    if mode == 1:
+        target = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(12, 8)).apply(image)
+    elif mode == 2:
+        base = cv2.GaussianBlur(image, (0, 0), 1.6)
+        detail = np.clip(cv2.subtract(image, base, dtype=cv2.CV_16S), -16, 16)
+        target = cv2.addWeighted(image, 1.0, detail, 1.3, 0, dtype=cv2.CV_8U)
+    elif mode == 3:
+        target = cv2.bilateralFilter(image, 5, 16, 2.0)
+    else:
+        raise ValueError("Неизвестный фильтр")
+    return cv2.addWeighted(image, 1 - alpha, target, alpha, 0)
+
+
+def weld_view(raw, photo, limits, settings, base, mode, strength):
+    """Blend local structure from native GV into the current view. Display only."""
+    if strength <= 0:
+        return base
+    if mode not in (4, 5):
+        raise ValueError("Неизвестный режим шва")
+    fine = mode == 5
+    # Median absolute difference between adjacent pixels, sampled across the image.
+    sample = raw[::5, ::4].astype(np.float32)
+    neighbor = raw[::5, 1::4].astype(np.float32)
+    diff = sample[:, : neighbor.shape[1]] - neighbor
+    sigma = float(np.median(np.abs(diff))) / 0.953872 if diff.size else 0.0
+    span = max(float(limits[1] - limits[0]), 1e-10)
+    floor = max(sigma, span / 1200)
+    sign = (-1 if photo == "MONOCHROME1" else 1) * (-1 if settings["negative"] else 1)
+    result = np.empty_like(base)
+    # Bounded scratch space for large exposures. Overlap covers all local kernels.
+    radius = 10 if fine else 26
+    margin = 4 * radius + 16
+    h, w = raw.shape
+    alpha = min(100, strength) / 100
+    for start in range(0, h, 1024):
+        for left in range(0, w, 2048):
+            end = min(start + 1024, h)
+            right = min(left + 2048, w)
+            y = max(0, start - margin)
+            x = max(0, left - margin)
+            block = raw[y : end + margin, x : right + margin].astype(np.float32)
+            smooth = cv2.GaussianBlur(block, (0, 0), 0.95 if fine else 1.65)
+            # Three box passes approximate a wide Gaussian with no resize seams.
+            trend = smooth
+            for _ in range(3):
+                trend = cv2.blur(trend, (2 * radius + 1,) * 2)
+            band = smooth - trend
+            broad = cv2.GaussianBlur(band, (0, 0), 1.85 if fine else 3.2)
+            residual = band - broad
+            noise2 = (floor * (0.62 if fine else 0.43)) ** 2
+            band = broad + residual * (
+                residual * residual / (residual * residual + noise2)
             )
-        diff = core[y, x] - np.stack(ring)
-        pairs = (diff[:8] + diff[8:]) * 0.5
-        denom = contrast[y, x]
-        score = np.median(pairs, axis=0) / denom
-        local = np.mean(diff > denom * 0.7, axis=0)
-        valid = (
-            (score > cutoff)
-            & (local >= (0.875, 0.75, 0.75)[sensitivity])
-            & (np.quantile(pairs, 0.25, axis=0) > denom * cutoff * 0.48)
-        )
-        # Reject locations whose curvature is concentrated in only one direction.
-        xx = cv2.Sobel(core, cv2.CV_32F, 2, 0)[y, x]
-        yy = cv2.Sobel(core, cv2.CV_32F, 0, 2)[y, x]
-        xy = cv2.Sobel(core, cv2.CV_32F, 1, 1)[y, x]
-        trace = -(xx + yy)
-        valid &= np.hypot(xx - yy, 2 * xy) < (0.65, 0.82, 0.89)[sensitivity] * trace
-        valid &= (
-            np.min(pairs, axis=0)
-            > np.median(pairs, axis=0) * (0.36, 0.22, 0.17)[sensitivity]
-        )
-        for j in np.flatnonzero(valid):
-            candidates.append((float(score[j]), int(x[j]), int(y[j]), radius))
-    selected = []
-    for value, x, y, r in sorted(candidates, reverse=True):
-        if any(
-            (x - i) ** 2 + (y - j) ** 2 < max(10, r, s) ** 2 for i, j, s in selected
-        ):
-            continue
-        selected.append((x, y, r))
-        if len(selected) == 24:
-            break
-    return [(x - r, y - r, 2 * r + 1, 2 * r + 1) for x, y, r in selected]
+            # Reduce gain on steep transitions, including labels and edges.
+            rms = cv2.blur(band * band, (2 * radius + 1,) * 2)
+            z = band / np.sqrt(rms * 0.52 + (floor * (2.1 if fine else 2.65)) ** 2)
+            detail = 128 + sign * 98 * np.tanh(z)
+            sl = np.s_[start:end, left:right]
+            local = detail[start - y : end - y, left - x : right - x]
+            # Retain underlying brightness at maximum setting.
+            weight = alpha * 0.78
+            result[sl] = cv2.addWeighted(
+                base[sl], 1 - weight, local, weight, 0, dtype=cv2.CV_8U
+            )
+    return result
 
 
-def _linear(raw, photo, tracks, width, mode, sensitivity):
-    # Straighten each projection separately. The centre is a proxy for the root.
-    vertical, groups = arrays(tracks)
-    src = raw.T if vertical else raw
-    found = []
-    for u, v, r in groups:
-        start = max(0, int(np.ceil(u.min())))
-        end = min(src.shape[1], int(u.max()) + 1)
-        if end - start < 24:
-            continue
-        axis = np.arange(start, end, dtype=np.float32)
-        centre = np.interp(axis, u, v).astype(np.float32)
-        radius = np.interp(axis, u, r).astype(np.float32) * width
-        half = min(384, int(np.median(radius)))
-        if half < 10:
-            continue
-        offsets = np.arange(-half, half + 1, dtype=np.float32)[:, None] / half
-        ys = centre + radius * offsets
-        xs = np.broadcast_to(axis, ys.shape)
-        if max(src.shape + ys.shape) >= 32767:
-            raise ValueError("Кадр слишком велик для поиска линий")
-        band = cv2.remap(
-            src.astype(np.float32),
-            xs,
-            ys,
-            cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REPLICATE,
-        )
-        if photo == "MONOCHROME2":
-            band = -band
-        smooth = cv2.GaussianBlur(band, (0, 0), 3.2, sigmaY=1.25)
-        gap = min(10, max(4, half // 8))
-        high = smooth - np.roll(smooth, gap, axis=0)
-        low = smooth - np.roll(smooth, -gap, axis=0)
-        # Both flanks must support the ridge. A single step is insufficient.
-        response = np.minimum(high, low)
-        if mode == 3:
-            response = np.maximum(response, np.minimum(-high, -low))
-        sigma = cv2.blur(np.abs(band - smooth), (31, 17))
-        noise = max(1e-7, float(np.median(sigma)) * 0.65)
-        score = response / np.maximum(sigma, noise)
-        zone = (np.abs(offsets) >= 0.43) if mode == 2 else (np.abs(offsets) <= 0.43)
-        valid = zone & (ys >= gap + 1) & (ys < src.shape[0] - gap - 1)
-        valid[: gap + 1] = valid[-gap - 1 :] = False
-        binary = (valid & (score > (2.4, 1.65, 1.15)[sensitivity])).astype(np.uint8)
-        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((1, 5), np.uint8))
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
-        for i in range(1, n):
-            x, y, w, h, size = stats[i].tolist()
-            if w < (22, 14, 10)[sensitivity] or w < h * 2.35 or size < 1.6 * w:
-                continue
-            local = np.s_[y : y + h, x : x + w]
-            use = labels[local] == i
-            yy = ys[local][use]
-            top = int(yy.min())
-            box = (start + x, top, w, int(yy.max()) - top + 1)
-            if vertical:
-                box = (box[1], box[0], box[3], box[2])
-            weight = float(np.median(score[local][use])) * np.sqrt(w)
-            found.append((weight, box))
-    selected = []
-    for _, box in sorted(found, reverse=True):
-        x, y, w, h = box
-        if any(
-            abs(x + w / 2 - i - a / 2) < (w + a) * 0.28
-            and abs(y + h / 2 - j - b / 2) < (h + b) * 0.28
-            for i, j, a, b in selected
-        ):
-            continue
-        selected.append(box)
-        if len(selected) == 24:
-            break
-    return selected
+def render_filtered(mode, strength, *args):
+    base = dv.process_image(*args)
+    if mode in (4, 5):
+        return weld_view(*args[:4], base, mode, strength)
+    return enhance(base, mode, strength)
 
 
-def screen(raw, photo, tracks, width, mode, sensitivity=1):
-    """Visual candidates only. Coordinates and filter scales are in source pixels."""
-    if not tracks or not mode:
-        return []
-    if mode in (2, 3):
-        return _linear(raw, photo, tracks, width, mode, sensitivity)
-    if mode != 1:
-        raise ValueError("Неизвестный режим поиска")
-    area = mask(raw.shape, tracks, width)
-    x, y, w, h = cv2.boundingRect(area)
-    if not w or not h:
-        return []
-    x0 = max(0, x - 52)
-    y0 = max(0, y - 52)
-    sl = np.s_[y0 : y + h + 52, x0 : x + w + 52]
-    inside = cv2.distanceTransform(area[sl], cv2.DIST_L2, 3) > (9, 6, 3)[sensitivity]
-    if not inside.any():
-        return []
-    a = raw[sl].astype(np.float32)
-    if photo == "MONOCHROME2":
-        a = -a
-    return [(x0 + x, y0 + y, w, h) for x, y, w, h in _compact(a, inside, sensitivity)]
+def _feature_weight(plane, minimum):
+    """Protect local extrema and edges relative to nearby high frequency variation."""
+    low = cv2.GaussianBlur(plane, (17, 17), 2.45)
+    diff = cv2.absdiff(plane, low)
+    # Winsorize before estimating background fluctuations near isolated points.
+    rough = cv2.blur(diff, (21, 21))
+    sigma = cv2.blur(np.minimum(diff, rough * 2.35), (21, 21))
+    sigma = np.maximum(sigma * 1.28, minimum)
+    # An isolated bright/dark point may be just one pixel wide.
+    peak = diff / sigma
+    sm = cv2.GaussianBlur(plane, (5, 5), 0.8)
+    gx = cv2.Sobel(sm, cv2.CV_32F, 1, 0, scale=0.125)
+    gy = cv2.Sobel(sm, cv2.CV_32F, 0, 1, scale=0.125)
+    grad = cv2.magnitude(gx, gy)
+    avg = cv2.blur(grad, (21, 21))
+    score = np.maximum(peak, grad / np.maximum(1.38 * avg, minimum))
+    protection = np.clip((score - 1.35) / 1.5, 0.0, 1.0)
+    protection *= protection * (3.0 - 2.0 * protection)
+    return protection, low
 
 
-def handles(tracks, width):
-    vertical, groups = tracks
-    for j, (u, v, r) in enumerate(groups):
-        for i in np.linspace(0, len(u) - 1, 7).round().astype(int):
-            for side in (-1, 1):
-                x, y = u[i], v[i] + side * r[i] * width
-                yield j, i, side, QPointF(y, x) if vertical else QPointF(x, y)
+def suppress_grain(image, raw, amount):
+    """Optional final display pass. No frame averaging or interpolation between exposures."""
+    if not amount:
+        return image
+    if image.shape != raw.shape or image.ndim != 2 or image.dtype != np.uint8:
+        raise ValueError("Неверная геометрия или тип изображения")
+    height, width = image.shape
+    out = np.empty_like(image)
+    # Halo exceeds the combined support of smoothing, noise estimate and dilation.
+    pad = 36
+    mix = 0.85 * min(100, max(0, int(amount))) / 100.0
+    for y in range(0, height, 640):
+        for x in range(0, width, 1536):
+            top, left = max(0, y - pad), max(0, x - pad)
+            bottom, right = min(height, y + 640), min(width, x + 1536)
+            block = np.s_[top : bottom + pad, left : right + pad]
+            src = image[block].astype(np.float32)
+            guard, _ = _feature_weight(raw[block].astype(np.float32), 1.0e-10)
+            visible, low = _feature_weight(src, 0.65)
+            guard = np.maximum(guard, visible)
+            guard = np.maximum(guard, 0.35 * cv2.dilate(guard, None))
+            # Bound every correction in display levels, never rewrite the source.
+            delta = np.clip(low - src, -18.0, 18.0) * (1.0 - guard) * mix
+            dst = np.clip(np.rint(src + delta), 0, 255).astype(np.uint8)
+            out[y:bottom, x:right] = dst[
+                y - top : bottom - top, x - left : right - left
+            ]
+    return out
 
 
-class Editable:
-    editing = False
-    drag_band = None
-    suggestions = ()
-    mark_kind = 0
-
-    def extras(self, p, t):
-        if self.weld_hidden or not self.weld_tracks:
-            return
-        p.save()
-        if self.editing:
-            p.setBrush(QColor("#f8fbff"))
-            p.setPen(QPen(QColor("#006462"), 1.8))
-            for _, _, _, pt in handles(self.weld_tracks, self.weld_width):
-                p.drawEllipse(t.map(pt), 5.0, 5.0)
-        else:
-            for x, y, w, h in self.suggestions:
-                if self.mark_kind in (2, 3):
-                    from PySide6.QtCore import QRectF
-
-                    box = t.mapRect(QRectF(x, y, w, h)).adjusted(-4, -4, 4, 4)
-                    ink = "#ffbf52" if self.mark_kind == 2 else "#a5baff"
-                    for color, size in [("#1c1720", 3.0), (ink, 1.55)]:
-                        p.setPen(QPen(QColor(color), size))
-                        p.drawRoundedRect(box, 3.0, 3.0)
-                    continue
-                pt = t.map(QPointF(x + w / 2, y + h / 2))
-                radius = max(8.0, np.hypot(w, h) * self.zoom * 0.5 + 4)
-                for color, size in [("#271023", 3.0), ("#ff85d1", 1.65)]:
-                    p.setPen(QPen(QColor(color), size))
-                    p.drawEllipse(pt, radius, radius)
-        p.restore()
-
-    def grab_band(self, event):
-        if not self.editing or not self.weld_tracks or self.weld_hidden:
-            return False
-        if event.button() == Qt.MouseButton.RightButton:
-            if self.drag_band:
-                self.weld_tracks = self.drag_band[-1]
-                self.drag_band = None
-                self.update()
-            return True
-        if event.button() != Qt.MouseButton.LeftButton:
-            return False
-        t = QTransform()
-        self.apply_transform(t)
-        options = [
-            ((t.map(point) - event.position()).manhattanLength(), j, i, s)
-            for j, i, s, point in handles(self.weld_tracks, self.weld_width)
-        ]
-        distance, j, i, side = min(options)
-        if distance > 15:
-            return False
-        self.drag_band = (j, i, side, self.map_raw(event.position()), self.weld_tracks)
-        return True
-
-    def mouseMoveEvent(self, event):
-        if not self.drag_band:
-            return super().mouseMoveEvent(event)
-        j, i, side, pt, original = self.drag_band
-        vertical, groups = original
-        delta = self.map_raw(event.position()) - pt
-        du, dv = (delta.y(), delta.x()) if vertical else (delta.x(), delta.y())
-        w, h = self.image.width(), self.image.height()
-        if vertical:
-            w, h = h, w
-        u, v, r = groups[j]
-        lo = v - r * self.weld_width
-        hi = v + r * self.weld_width
-        influence = np.maximum(0, 1 - np.abs(np.arange(len(u)) - i) * 6 / (len(u) - 1))
-        if side < 0:
-            lo = np.minimum(hi - 4, np.maximum(0, lo + dv * influence))
-        else:
-            hi = np.maximum(lo + 4, np.minimum(h - 1, hi + dv * influence))
-        if i in (0, len(u) - 1):
-            start = np.clip(u[0] + du, 0, u[-1] - 8) if i == 0 else u[0]
-            end = np.clip(u[-1] + du, u[0] + 8, w - 1) if i else u[-1]
-            u = np.linspace(start, end, len(u))
-        out = list(groups)
-        out[j] = (u, (lo + hi) * 0.5, (hi - lo) / 2 / self.weld_width)
-        self.weld_tracks = (vertical, out)
-        self.update()
-
-    def mouseReleaseEvent(self, event):
-        if self.drag_band and event.button() == Qt.MouseButton.LeftButton:
-            self.mouseMoveEvent(event)
-            original = self.drag_band[-1]
-            self.drag_band = None
-            self.commit_band(original)
-            return
-        super().mouseReleaseEvent(event)
+def render_quiet(amount, mode, strength, *args):
+    normal = render_filtered(mode, strength, *args)
+    return suppress_grain(normal, args[0], amount)
 
 
-class Workbench:
-    def setup_bands(self, layout):
-        self.view.commit_band = self.save_shape
-        self.edits = []
-        self.hint_key = 0
-        self.hint_job = None
-        self.options = QWidget()
-        panel = QVBoxLayout(self.options)
-        panel.setContentsMargins(0, 0, 0, 2)
-        tools = QHBoxLayout()
-        self.edit_band = QPushButton("Править")
-        self.edit_band.setCheckable(True)
-        self.edit_band.toggled.connect(self.edit_mode)
-        self.undo_band = self.button("Назад", self.undo_shape)
-        self.restore_band = self.button("Сброс", self.clear_shape)
-        self.restore_band.setToolTip("Вернуть автоматические границы текущего кадра")
-        for b in (self.edit_band, self.undo_band, self.restore_band):
-            tools.addWidget(b)
-        panel.addLayout(tools)
-        self.inside_only = QCheckBox("Обработка только внутри шва")
-        self.inside_only.toggled.connect(self.render_band)
-        panel.addWidget(self.inside_only)
-        self.screen_mode = QComboBox()
-        self.screen_mode.addItems(
+def render_inside(original, tracks, width, amount, mode, strength, *args):
+    if not tracks:
+        return original.copy()
+    processed = render_quiet(amount, mode, strength, *args)
+    return WeldTools.local_image(processed, original, tracks, width)
+
+
+def number(v):
+    return f"{v:.2f}".replace(".", ",") if v is not None else "—"
+
+
+def export_profile(path, data, scale, frame, index, width=1):
+    path = Path(path)
+    if path.suffix.lower() != ".csv":
+        raise ValueError("Выберите расширение .csv")
+    with path.open("x", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream, delimiter=";")
+        writer.writerow(
             [
-                "Поиск выключен",
-                "Поры · округлые точки",
-                "Подрезы · вдоль кромок",
-                "Корень · центральная зона",
+                "Экспозиция",
+                "Линия",
+                "Расстояние px",
+                "Расстояние мм",
+                "X px",
+                "Y px",
+                "GV" if width == 1 else f"Среднее GV, полоса {width} px",
             ]
         )
-        self.screen_mode.setToolTip(
-            "Пробный поиск по форме и яркости. До 24 ориентиров. Возможны пропуски и ложные срабатывания."
-        )
-        self.screen_mode.currentIndexChanged.connect(self.find_hints)
-        panel.addWidget(self.screen_mode)
-        self.sensitivity_mode = QComboBox()
-        self.sensitivity_mode.addItems(
-            ["Строгий отбор", "Стандартный отбор", "Расширенный поиск"]
-        )
-        self.sensitivity_mode.setCurrentIndex(1)
-        self.sensitivity_mode.setToolTip(
-            "Строгий режим может пропускать слабые сигналы. Расширенный включает больше помех. Ширина контура влияет на поиск."
-        )
-        self.sensitivity_mode.currentIndexChanged.connect(self.find_hints)
-        self.sensitivity_mode.hide()
-        panel.addWidget(self.sensitivity_mode)
-        self.hint_label = self.label("")
-        self.hint_label.setStyleSheet("color:#ffb1d9")
-        panel.addWidget(self.hint_label)
-        self.options.hide()
-        layout.insertWidget(8, self.options)
-
-    def edit_mode(self, active):
-        if active:
-            self.tool("pan")
-            self.view.setFocus()
-        elif self.view.drag_band:
-            self.view.weld_tracks = self.view.drag_band[-1]
-            self.view.drag_band = None
-        self.view.editing = active
-        self.view.update()
-        if active:
-            self.weld_note.setText("Тяни точки. Крайние меняют и длину.")
-        elif self.view.weld_tracks:
-            self.weld_note.setText("Проверьте контуры")
-
-    def render_band(self, *args):
-        if self.raw is not None:
-            self.queue_render()
-
-    def save_shape(self, old):
-        self.edits.append(pack(old) if old else None)
-        self.edits = self.edits[-30:]
-        self.undo_band.setEnabled(True)
-        self.current_record()["manual_weld"] = pack(self.view.weld_tracks)
-        self.mark_dirty()
-        self.changed_shape()
-
-    def undo_shape(self):
-        if not self.edits:
-            return
-        self.edit_band.setChecked(False)
-        prior = self.edits.pop()
-        self.undo_band.setEnabled(bool(self.edits))
-        if not prior:
-            self.clear_shape()
-            return
-        self.current_record()["manual_weld"] = prior
-        self.view.weld_tracks = arrays(prior)
-        self.mark_dirty()
-        self.changed_shape()
-
-    def clear_shape(self):
-        fr = self.current_record()
-        if fr is None:
-            return
-        fr.pop("manual_weld", None)
-        fr.pop("weld_pct", None)
-        self.mark_dirty()
-        self.search_weld()
-
-    def use_box(self):
-        fr = self.current_record()
-        if not fr or self.raw is None:
-            return
-        if not fr.get("roi"):
-            self.info_message(
-                "Выделите прямоугольник инструментом ROI и повторите команду."
+        for d, x, y, g in zip(*data):
+            writer.writerow(
+                [
+                    frame,
+                    index,
+                    str(float(d)).replace(".", ","),
+                    str(float(d * scale)).replace(".", ",") if scale > 0 else "",
+                    int(x),
+                    int(y),
+                    str(float(g)).replace(".", ","),
+                ]
             )
+
+
+class GVCanvas(WeldTools.Editable, cards.LineCanvas):
+    regions = None
+    marker = None
+    picking = None
+    cancelled = Signal()
+    snr_rect = None
+    placed = Signal(int, int)
+    weld_tracks = None
+    weld_width = 1.0
+    weld_hidden = False
+
+    def draw_weld(self, p, t):
+        if not self.weld_tracks or self.weld_hidden:
             return
-        x, y, a, b = fr["roi"]
-        vertical = b - y > a - x
-        if vertical:
-            x, y, a, b = y, x, b, a
-        if min(a - x, b - y) < 10:
-            self.info_message("Нужна область не менее 10 × 10 пикселей.")
+        vertical, tracks = self.weld_tracks
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setClipRect(t.mapRect(QRectF(0, 0, self.image.width(), self.image.height())))
+        for (u, v, r), ink in zip(tracks, ("#55f1d0", "#ffc565")):
+            path = QPainterPath()
+            for sign in (-1, 1):
+                indices = range(len(u)) if sign == -1 else reversed(range(len(u)))
+                for i in indices:
+                    x, y = float(u[i]), float(v[i] + sign * r[i] * self.weld_width)
+                    pt = t.map(QPointF(y, x) if vertical else QPointF(x, y))
+                    if sign == -1 and i == 0:
+                        path.moveTo(pt)
+                    else:
+                        path.lineTo(pt)
+            path.closeSubpath()
+            for color, size in (("#13232d", 3.1), (ink, 1.55)):
+                p.setPen(QPen(QColor(color), size))
+                p.drawPath(path)
+        p.restore()
+
+    def mousePressEvent(self, event):
+        if self.grab_band(event):
             return
-        self.weld_generation += 1
-        self.edit_band.setChecked(False)
-        old = self.view.weld_tracks
-        r = (b - y) / 2 / self.view.weld_width
-        self.view.weld_tracks = arrays(
-            (vertical, [(np.linspace(x, a, 61), np.full(61, (y + b) / 2), r)])
-        )
-        self.save_shape(old)
-        self.ready_shape()
-        self.edit_band.setChecked(True)
-
-    def ready_shape(self):
-        has = bool(self.view.weld_tracks)
-        for obj in [
-            self.band_width,
-            self.jump_weld,
-            self.edit_band,
-            self.inside_only,
-            self.screen_mode,
-        ]:
-            obj.setEnabled(has)
-        self.undo_band.setEnabled(bool(self.edits))
-        self.options.show()
-        self.changed_shape()
-
-    def changed_shape(self):
-        self.view.update()
-        if self.inside_only.isChecked():
-            self.render_band()
-        self.find_hints()
-
-    def find_hints(self, *args):
-        self.hint_key += 1
-        key = self.hint_key
-        if self.hint_job:
-            self.hint_job.cancel()
-        self.view.suggestions = []
-        self.view.update()
-        self.hint_label.hide()
-        mode = self.screen_mode.currentIndex()
-        self.sensitivity_mode.setVisible(bool(mode and self.view.weld_tracks))
-        self.view.mark_kind = mode
-        if not mode or self.raw is None or not self.view.weld_tracks:
+        if self.picking and event.button() == Qt.MouseButton.RightButton:
+            self.cancelled.emit()
+            event.accept()
             return
-        self.hint_label.setText("Поиск по исходным GV…")
-        self.hint_label.show()
+        if self.picking == "SNR" and event.button() == Qt.MouseButton.LeftButton:
+            pt = self.map_raw(event.position())
+            if self.inside(pt):
+                self.placed.emit(int(pt.x()), int(pt.y()))
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
-        def finish(results):
-            if key != self.hint_key:
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.image is None or not (
+            self.weld_tracks or self.regions or self.marker or self.snr_rect
+        ):
+            return
+        p = QPainter(self)
+        try:
+            t = QTransform()
+            self.apply_transform(t)
+            self.draw_weld(p, t)
+            self.extras(p, t)
+            for name, color in zip(("A", "B"), COLORS):
+                rect = (self.regions or {}).get(name)
+                if not rect:
+                    continue
+                x, y, a, b = rect
+                box = t.mapRect(QRectF(x, y, a - x, b - y))
+                p.setPen(QPen(QColor(color), 1.6))
+                p.drawRect(box)
+                positions = [
+                    QRectF(box.left(), box.top() - 21, 20, 20),
+                    QRectF(box.right() + 1, box.bottom() + 1, 20, 20),
+                    QRectF(box.left() - 21, box.bottom() + 1, 20, 20),
+                    QRectF(box.right() + 1, box.top() - 21, 20, 20),
+                ]
+                tag = next(
+                    (
+                        r
+                        for r in positions
+                        if QRectF(self.rect()).contains(r)
+                        and self.hit_line(r.center()) is None
+                    ),
+                    positions[0],
+                )
+                p.fillRect(tag, QColor(color))
+                p.setPen(QColor("#09131a"))
+                p.drawText(tag, CENTER, name)
+            if self.snr_rect:
+                x, y, width, height, value = self.snr_rect
+                box = t.mapRect(QRectF(x, y, width, height))
+                p.setPen(QPen(QColor("#ffbc57"), 1.5))
+                p.drawRect(box)
+                label = "SNR GV  " + number(value)
+                size = p.fontMetrics().horizontalAdvance(label) + 16
+                tag = QRectF(
+                    max(0, min(self.width() - size, box.left())),
+                    box.bottom() + 5,
+                    size,
+                    24,
+                )
+                if tag.bottom() > self.height():
+                    tag.moveBottom(box.top() - 5)
+                p.fillRect(tag, QColor(11, 17, 25, 230))
+                p.drawText(tag, CENTER, label)
+            if self.marker:
+                x, y = self.marker
+                pt = t.map(QPointF(x + 0.5, y + 0.5))
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                for col, width in (("#10151b", 4), ("#ffe082", 2)):
+                    p.setPen(QPen(QColor(col), width))
+                    p.drawEllipse(pt, 6.0, 6.0)
+        finally:
+            p.end()
+
+
+dv.ImageCanvas = GVCanvas
+
+
+class Graph(QWidget):
+    bounds = None
+    hover = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(310, 112)
+        self.setMouseTracking(True)
+        self.data = None
+        self.scale = 0
+        self.pos = -1
+        self.curve = None
+
+    def assign(self, data, scale):
+        self.data = data
+        self.scale = scale
+        self.pos = -1
+        self.curve = None
+        self.update()
+
+    def box(self):
+        return QRectF(75, 14, self.width() - 101, self.height() - 44)
+
+    def resizeEvent(self, event):
+        self.curve = None
+        super().resizeEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.data is None:
+            return
+        box = self.box()
+        t = (event.position().x() - box.left()) / box.width()
+        self.pos = round(max(0, min(1, t)) * (len(self.data[0]) - 1))
+        self.hover.emit(self.pos)
+        self.update()
+
+    def leaveEvent(self, event):
+        self.pos = -1
+        self.hover.emit(-1)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        try:
+            p.fillRect(self.rect(), QColor("#0b1119"))
+            p.setPen(QColor("#a3b5ca"))
+            if self.data is None:
+                p.drawText(
+                    self.rect(), CENTER, "Проведите линию на снимке двумя щелчками"
+                )
                 return
-            self.view.suggestions = results
-            self.view.update()
-            info = [
-                "",
-                "Округлые тёмные участки",
-                "Тёмные линии у краёв зоны",
-                "Ось полосы условна",
-            ][mode]
-            self.hint_label.setText(
-                f"{info} · {len(results)} из макс. 24. Сверьте вручную."
+            d, x, y, g = self.data
+            box = self.box()
+            lo, hi = self.bounds or (float(g.min()), float(g.max()))
+            if lo == hi:
+                lo -= 0.5
+                hi += 0.5
+            px = lambda i: box.left() + box.width() * i / (len(g) - 1)
+            py = lambda v: box.bottom() - box.height() * (v - lo) / (hi - lo)
+            for i in range(3):
+                value = lo + (hi - lo) * i / 2
+                yy = py(value)
+                p.setPen(QColor("#2b3848"))
+                p.drawLine(QPointF(box.left(), yy), QPointF(box.right(), yy))
+                p.setPen(QColor("#acc0d2"))
+                p.drawText(
+                    QRectF(0, yy - 10, 69, 20),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    f"{value:.6g}".replace(".", ","),
+                )
+            length = d[-1] * (self.scale or 1)
+            for i in range(5 if box.width() > 480 else 3):
+                t = i / (4 if box.width() > 480 else 2)
+                xx = box.left() + t * box.width()
+                left = min(xx - 46, self.width() - 94)
+                p.drawText(
+                    QRectF(left, box.bottom() + 3, 92, 23),
+                    CENTER,
+                    number(length * t) + (" мм" if self.scale else " px"),
+                )
+            if self.curve is None:
+                self.curve = QPainterPath(QPointF(px(0), py(g[0])))
+                # Preserve local extrema when many samples share one screen column.
+                stride = max(1, int(len(g) / box.width()))
+                for i in range(0, len(g), stride):
+                    group = g[i : i + stride]
+                    for j in sorted({i + int(group.argmin()), i + int(group.argmax())}):
+                        self.curve.lineTo(px(j), py(g[j]))
+                self.curve.lineTo(px(len(g) - 1), py(g[-1]))
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(QColor(COLORS[0]), 1.4))
+            p.drawPath(self.curve)
+            if self.pos >= 0:
+                xx = px(self.pos)
+                p.setPen(QPen(QColor("#ffcf76"), 1.3))
+                p.drawLine(QPointF(xx, box.top()), QPointF(xx, box.bottom()))
+                p.setBrush(QColor("#ffcf76"))
+                p.drawEllipse(QPointF(xx, py(g[self.pos])), 4.0, 4.0)
+        finally:
+            p.end()
+
+
+COMPACT_STYLE = """
+QWidget {background:#121820;color:#d4deea;font-family:"Segoe UI","DejaVu Sans";font-size:12px}
+QLabel {background:transparent}
+QLabel#caption {font-size:11px;color:#90a4bb;font-weight:600; padding:4px}
+QPushButton {background:#202a37;border:1px solid #2c3949;border-radius:6px;padding:5px 8px;min-height:18px}
+QPushButton::menu-indicator {subcontrol-position:right center;right:4px}
+QPushButton:has-menu {padding-right:17px}
+QPushButton:hover, QComboBox:hover {background:#2b3848;border:1px solid #53677d}
+QPushButton#primary {background:#bb3946;border:1px solid #d34b57;font-weight:600;color:white}
+QPushButton#primary:hover {background:#d74954}
+QPushButton:checked, QPushButton[active="true"] {background:#143e42;border:1px solid #297674;color:#80ebdb}
+QPushButton:disabled {background:#171f28;color:#6b8095;border-color:#26303c}
+QMenu {background:#1b2430;border:1px solid #39475a;padding:5px}
+QMenu::item {padding:8px 26px;border-radius:4px}
+QMenu::item:selected {background:#314354}
+QMenu::separator {height:1px;background:#374658;margin:4px}
+QComboBox, QSpinBox,QDoubleSpinBox,QLineEdit {background:#10151d;border:1px solid #334153;padding:5px;border-radius:5px}
+QComboBox#section {background:#243143;color:#f2f6fa;font-size:14px;font-weight:600;padding:8px}
+QComboBox QAbstractItemView {selection-background-color:#2b565e}
+QListWidget {background:#0d1219;border:1px solid #232e3b;border-radius:7px;padding:3px}
+QListWidget::item {padding:6px 4px;border-radius:4px}
+QListWidget::item:selected {background:#233e49;color:#e2fffa;border-left:3px solid #46c2b5}
+QListWidget::item:hover {background:#283849}
+QSlider::groove:horizontal {background:#344150;height:4px}
+QSlider::sub-page:horizontal {background:#4fb9b1}
+QSlider::handle:horizontal {background:#e5f1f3;border-radius:6px;width:12px;margin:-4px 0}
+QCheckBox::indicator:checked {background:#238a83;border:1px solid #72dfce}
+QSplitter::handle {background:#202a36}
+QTabWidget::pane {border:none}
+QStatusBar {background:#10151c;color:#8da2b8}
+"""
+
+
+class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(
+            "RedUsersLab 1.5.3.6 · Шов · Industrial Digital Radiography"
+        )
+        self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
+        self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.gv_dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.gv_dock)
+        panel = QWidget()
+        self.gv_dock.setWidget(panel)
+        root = QHBoxLayout(panel)
+        root.setContentsMargins(8, 3, 8, 4)
+        left = QVBoxLayout()
+        root.addLayout(left, 1)
+        row = QHBoxLayout()
+        left.addLayout(row)
+        self.selector = QComboBox()
+        self.selector.setMinimumWidth(114)
+        self.selector.currentIndexChanged.connect(self.refresh_profile)
+        self.new_line = self.button("Новая линия", lambda: self.tool("line"))
+        self.csv_button = self.button("CSV", self.save_profile_csv)
+        self.copy_button = self.button("Копировать", self.copy_samples)
+        self.copy_button.setToolTip("Копировать профиль в Excel через буфер обмена")
+        self.axis = QComboBox()
+        self.axis.addItems(["Y · профиль", "Y · весь кадр", "Y · от нуля"])
+        self.axis.currentIndexChanged.connect(self.refresh_profile)
+        self.band = QComboBox()
+        self.band.addItems([f"Полоса {n} px" for n in WIDTHS])
+        self.band.setToolTip(
+            "Среднее поперёк линии. За границей кадра отсчёты пропускаются."
+        )
+        self.band.currentIndexChanged.connect(self.refresh_profile)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        for obj in [
+            self.selector,
+            self.new_line,
+            self.csv_button,
+            self.copy_button,
+            self.axis,
+            self.band,
+            self.summary,
+        ]:
+            row.addWidget(obj)
+        row.setStretch(6, 1)
+        self.graph = Graph()
+        self.graph.setToolTip(
+            "Значения исходных пикселей вдоль линии, без интерполяции. Равномерный шаг ≤ 1 px, один пиксель может встретиться повторно."
+        )
+        left.addWidget(self.graph, 1)
+        self.readout = QLabel()
+        self.readout.setStyleSheet("color:#e3ba72")
+        left.addWidget(self.readout)
+        self.graph.hover.connect(self.inspect_sample)
+        self.side = QTabWidget()
+        self.side.setMinimumWidth(370)
+        self.side.setMaximumWidth(440)
+        root.addWidget(self.side)
+        contrast_page = QWidget()
+        self.side.addTab(contrast_page, "Контраст A / B")
+        layout = QVBoxLayout(contrast_page)
+        self.a_button = self.button("A · Объект", lambda: self.pick("A"))
+        self.b_button = self.button("B · Фон", lambda: self.pick("B"))
+        self.clear_button = self.button("Сброс A/B", self.clear_regions)
+        self.row(layout, self.a_button, self.b_button, self.clear_button)
+        self.stats_labels = {}
+        for name, color in zip(("A", "B"), COLORS):
+            label = QLabel()
+            label.setStyleSheet("color:" + color)
+            self.stats_labels[name] = label
+            layout.addWidget(label)
+        self.result = self.label()
+        self.result.setTextFormat(Qt.TextFormat.PlainText)
+        self.result.setStyleSheet("background:#202d39;padding:6px;font-weight:bold")
+        layout.addWidget(self.result)
+        layout.addWidget(
+            self.label(
+                "Контраст = |ΔGV| / |среднее B| × 100 %. CNR = |ΔGV| / σ фона B. Используются все пиксели B. Без нормирования."
             )
+        )
+        layout.addStretch()
+        filters = QWidget()
+        self.side.addTab(filters, "Изображение")
+        fl = QVBoxLayout(filters)
+        self.filter_mode = QComboBox()
+        self.filter_mode.addItems(FILTERS)
+        self.strength = QSlider(Qt.Orientation.Horizontal)
+        self.strength.setRange(0, 100)
+        self.strength.setValue(60)
+        self.amount = QLabel("40 %")
+        fl.addWidget(self.filter_mode)
+        self.row(fl, QLabel("Сила"), self.strength, self.amount)
+        self.reset_filter = self.button(
+            "Отключить усиление", lambda: self.filter_mode.setCurrentIndex(0)
+        )
+        self.row(fl, self.reset_filter, self.button("Сравнение", self.toggle_compare))
+        fl.addWidget(
+            self.label(
+                "Режимы шва используют исходные GV. Возможны ореолы и усиление шума. Сверяйте с оригиналом, удерживая пробел на снимке."
+            )
+        )
+        fl.addStretch()
+        self.snr_page = QWidget()
+        self.side.addTab(self.snr_page, "SNR")
+        options = QVBoxLayout(self.snr_page)
+        self.size_box = QComboBox()
+        self.size_box.addItems([f"{w} × {h} px" for w, h in SIZES])
+        self.choose_snr = self.button("Указать центр", self.start_snr)
+        self.row(
+            options,
+            self.size_box,
+            self.choose_snr,
+            self.button("Сброс", self.clear_snr),
+        )
+        self.sx = QSpinBox()
+        self.sy = QSpinBox()
+        self.row(
+            options,
+            QLabel("X₀"),
+            self.sx,
+            QLabel("Y₀"),
+            self.sy,
+            self.button("Замер", self.measure),
+        )
+        self.snr_info = self.label()
+        self.snr_info.setStyleSheet("background:#202d39;color:#ffcf76;padding:5px")
+        options.addWidget(self.snr_info)
+        options.addWidget(
+            self.label(
+                "X₀, Y₀ — левый верхний пиксель в исходном кадре, от 0. GV без линеаризации. Не для нормативной оценки."
+            )
+        )
+        options.addStretch()
+        self.view.placed.connect(self.place_snr)
+        self.size_box.currentIndexChanged.connect(self.size_changed)
+        for spin in (self.sx, self.sy):
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(self.measure)
+        self.side.currentChanged.connect(self.sync_snr)
+        self.filter_mode.currentIndexChanged.connect(self.filter_changed)
+        self.strength.valueChanged.connect(self.filter_changed)
+        self.gv_button = QPushButton("Профиль GV  ·  Ctrl+G")
+        self.gv_button.setCheckable(True)
+        self.gv_button.setStyleSheet(
+            "QPushButton:checked{background:#155955;border-color:#44d7c6}"
+        )
+        self.centralWidget().layout().itemAt(0).layout().insertWidget(4, self.gv_button)
+        self.gv_button.clicked.connect(
+            lambda: self.gv_dock.setVisible(self.gv_button.isChecked())
+        )
+        shortcut = QShortcut(QKeySequence("Ctrl+G"), self)
+        shortcut.activated.connect(self.gv_button.click)
+        self.shortcuts.append(shortcut)
+        self.view.cancelled.connect(lambda: self.tool("pan"))
+        self.side.currentChanged.connect(lambda: self.cancel_pick())
+        self.gv_dock.visibilityChanged.connect(self.visibility)
+        self.gv_dock.hide()
+        self.sync_gv()
 
-        def failed(msg):
-            if key == self.hint_key:
-                self.hint_label.setText(msg)
+        self.compact_ui()
 
-        self.hint_job = self.submit(
-            screen,
+    def compact_ui(self):
+        from PySide6.QtWidgets import QMenu
+        from PySide6.QtGui import QIcon, QPixmap
+        from PySide6.QtSvg import QSvgRenderer
+
+        def icon(path, color="#c6d5e5"):
+            svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" stroke="{color}" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+            pix = QPixmap(36, 36)
+            pix.fill(Qt.GlobalColor.transparent)
+            with QPainter(pix) as painter:
+                QSvgRenderer(svg.encode()).render(painter)
+            pix.setDevicePixelRatio(2)
+            return QIcon(pix)
+
+        def group(title, entries):
+            btn = QPushButton(title)
+            menu = QMenu(btn)
+            btn.setMenu(menu)
+            for name, fn in entries:
+                if not name:
+                    menu.addSeparator()
+                else:
+                    menu.addAction(name).triggered.connect(
+                        lambda checked=False, f=fn: f()
+                    )
+            return btn
+
+        def take(layout):
+            widgets = []
+            while layout.count():
+                obj = layout.takeAt(0).widget()
+                if obj is not None:
+                    obj.hide()
+                    widgets.append(obj)
+            return widgets
+
+        def add(layout, *widgets):
+            for widget in widgets:
+                layout.addWidget(widget)
+                widget.show()
+
+        self.setStyleSheet(COMPACT_STYLE)
+        main = self.centralWidget().layout()
+        head = main.itemAt(0).layout()
+        bar = main.takeAt(1).layout()
+        buttons = take(bar)
+        logo = take(head)[0]
+        logo.setText(
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3.6</span>'
+        )
+        head.setSpacing(6)
+        head.setContentsMargins(5, 3, 5, 5)
+        opening = group(
+            "Открыть",
+            [
+                ("Снимки    Ctrl+O", self.open_files),
+                ("Папку", self.open_folder),
+                ("", None),
+                ("Запустить автоимпорт", self.start_watch),
+                ("Остановить автоимпорт", self.stop_watch),
+            ],
+        )
+        opening.setObjectName("primary")
+        opening.setIcon(icon("M2 19V5h7l3 3h9v3M2 19h17l3-8H5z", "#ffffff"))
+        archive_btn = buttons[0]
+        archive_btn.setIcon(icon("M3 4h18v5H3z M5 9v11h14V9 M10 13h4"))
+        self.cards_button.setText("Дефекты")
+        self.cards_button.setIcon(icon("M4 5h16v15H4z M8 10h8M8 15h5"))
+        self.gv_button.setText("Профиль GV")
+        self.gv_button.setIcon(icon("M2 12h5l3-8 4 16 3-8h5", "#5de0cc"))
+        for b, key in [
+            (archive_btn, "Ctrl+J"),
+            (self.cards_button, "Ctrl+K"),
+            (self.gv_button, "Ctrl+G"),
+        ]:
+            b.setStyleSheet("")
+            b.setToolTip(key)
+        view = group(
+            "Вид",
+            [
+                ("Вписать    F4", self.fit_view),
+                ("Масштаб 1:1", lambda: self.view.set_zoom(1)),
+                ("Лента экспозиций", self.toggle_strip),
+                ("Сравнение с оригиналом", self.toggle_compare),
+                ("", None),
+                ("Боковые панели    Tab", self.toggle_panels),
+                ("Полный экран    F11", self.fullscreen),
+            ],
+        )
+        vm = view.menu()
+        for name, obj in [
+            ("Сохранять масштаб", self.keep_view),
+            ("Плавное увеличение", self.smooth),
+            ("Лупа    L", self.lens),
+        ]:
+            obj.hide()
+            action = vm.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(obj.isChecked())
+            action.toggled.connect(obj.setChecked)
+            obj.toggled.connect(action.setChecked)
+        zoom = vm.addMenu("Увеличение лупы")
+        for factor in ("2", "4", "8", "16"):
+            zoom.addAction(factor + "×").triggered.connect(
+                lambda checked=False, f=factor: self.lens_factor.setCurrentText(f)
+            )
+        more = group(
+            "Ещё",
+            [
+                ("Анализ контраста    F3", self.analyze),
+                ("Диагностика    Ctrl+D", self.export_diagnostic),
+                ("", None),
+                ("Сохранить карточку    Ctrl+S", self.save_record),
+                ("Проект отчёта PDF    Ctrl+P", self.export_pdf),
+            ],
+        )
+        logo.setToolTip("RedUsersLab · by Алексей Ефесов")
+        add(head, logo)
+        head.addSpacing(15)
+        add(head, opening, archive_btn, self.cards_button, self.gv_button)
+        head.addStretch()
+        credit = QLabel("© Алексей Ефесов")
+        credit.setStyleSheet("color:#9baec3;font-size:12px;padding-right:10px")
+        add(head, credit, view, more)
+        left = self.left_panel.layout()
+        left.setSpacing(6)
+        left.itemAt(0).widget().setText("СНИМКИ")
+        for j in (0, 2):
+            left.itemAt(j).widget().setObjectName("caption")
+        left.setStretch(1, 1)
+        left.setStretch(3, 4)
+        self.files.setMinimumHeight(43)
+        self.watch_status.setWordWrap(True)
+        self.watch_status.setStyleSheet("color:#8294a9;font-size:11px")
+        left.addWidget(self.watch_status)
+        self.watch_status.show()
+        self.source_info.hide()
+        details = QPushButton("Параметры снимка")
+        details.clicked.connect(
+            lambda: self.info_message(self.source_info.text() or "Откройте снимок")
+        )
+        left.insertWidget(left.indexOf(self.source_info), details)
+        nav = left.itemAt(4).layout()
+        for j, path in enumerate(("M15 5l-7 7 7 7", "M9 5l7 7-7 7")):
+            b = nav.itemAt(j).widget()
+            b.setIcon(icon(path))
+            b.setText("")
+            b.setFixedWidth(33)
+            b.setToolTip(("Предыдущая", "Следующая")[j] + " экспозиция")
+        nav.itemAt(2).widget().setText("К непросмотр.")
+        center = self.compare_splitter.parentWidget().layout()
+        tools = center.itemAt(3).layout()
+        old = take(tools)
+        take(center.takeAt(4).layout())
+        self.pointer_buttons = dict(zip(("pan", "line", "roi", "annotation"), old[:4]))
+        for btn, path in zip(
+            old[:4],
             (
-                self.raw,
-                self.frames[self.index]["photo"],
-                self.view.weld_tracks,
-                self.view.weld_width,
-                mode,
-                self.sensitivity_mode.currentIndex(),
+                "M12 2v20M2 12h20M9 5l3-3 3 3M5 9l-3 3 3 3M19 9l3 3-3 3M9 19l3 3 3-3",
+                "M3 16L16 3l5 5L8 21z M7 12l3 3M11 8l2 2M15 4l3 3",
+                "M3 9V4h5M16 4h5v5M3 15v5h5M16 20h5v-5",
+                "M3 4h12l6 6-11 11-7-7zM8 9h1",
             ),
+        ):
+            btn.setIcon(icon(path))
+        old[0].setText("Рука")
+        orientation = group(
+            "Поворот",
+            [
+                ("Влево на 90°", lambda: self.rotate(-90)),
+                ("Вправо на 90°", lambda: self.rotate(90)),
+                ("Отразить по вертикали", lambda: self.flip("flip_v")),
+                ("Отразить по горизонтали", lambda: self.flip("flip_h")),
+                ("Сброс ориентации", self.reset_orientation),
+            ],
+        )
+        tools.setSpacing(4)
+        tools.addStretch()
+        add(tools, *old[:4], self.line_button, orientation)
+        tools.addStretch()
+        self.tool("pan")
+        self.cursor_label.setStyleSheet("color:#98afc4;padding:5px")
+        self.title_label.setStyleSheet(
+            "color:#c7d4e4;font-weight:600;padding:7px;background:#171e28"
+        )
+        self.tabs.tabBar().hide()
+        self.section = QComboBox()
+        self.section.setObjectName("section")
+        self.section.addItems([self.tabs.tabText(i) for i in range(self.tabs.count())])
+        self.section.currentIndexChanged.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.section.setCurrentIndex)
+        self.section.setCurrentIndex(self.tabs.currentIndex())
+        self.inspector = QWidget()
+        panel = QVBoxLayout(self.inspector)
+        panel.setContentsMargins(4, 4, 4, 4)
+        panel.addWidget(self.section)
+        self.splitter.replaceWidget(2, self.inspector)
+        panel.addWidget(self.tabs)
+        self.tabs.show()
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setSizes([206, 1040, 294])
+        for i in range(3):
+            self.splitter.setStretchFactor(i, int(i == 1))
+        proc = self.tabs.widget(0).widget().layout()
+        grid = proc.takeAt(1).layout()
+        take(grid)
+        presets = group(
+            "Все профили",
+            [(n, lambda key=n: self.apply_profile(key)) for n in dv.PROFILES],
+        )
+        quick = QHBoxLayout()
+        quick.setSpacing(4)
+        for key in ("Оригинал", "PRO"):
+            quick.addWidget(self.button(key, lambda n=key: self.apply_profile(n)))
+        quick.addWidget(presets)
+        proc.insertLayout(1, quick)
+        proc.insertWidget(0, QLabel("Режим обработки"))
+        advanced = QPushButton("Тонкая настройка")
+        advanced.setCheckable(True)
+        for i in range(5, 10):
+            slider, spin = list(self.controls.values())[i]
+            for obj in (proc.itemAt(4 + 2 * i).widget(), slider, spin):
+                obj.hide()
+                advanced.toggled.connect(obj.setVisible)
+        for i in range(24, proc.count()):
+            item = proc.itemAt(i)
+            extras = (
+                [item.widget()]
+                if item.widget()
+                else (
+                    [
+                        item.layout().itemAt(j).widget()
+                        for j in range(item.layout().count())
+                    ]
+                    if item.layout()
+                    else []
+                )
+            )
+            for obj in extras:
+                if obj:
+                    obj.hide()
+                    advanced.toggled.connect(obj.setVisible)
+        advanced.setText("Расширенные настройки")
+        proc.insertWidget(14, advanced)
+        self.focus_mode = QComboBox()
+        self.focus_mode.addItems(FILTERS)
+        self.focus_mode.setToolTip(
+            "Ctrl+E — включить или отключить усиление текущего кадра. Пробел на снимке — оригинал."
+        )
+        self.focus_power = QSlider(Qt.Orientation.Horizontal)
+        self.focus_power.setRange(0, 100)
+        self.focus_level = QLabel()
+        self.focus_button = self.button("Шов  ·  Ctrl+E", self.toggle_focus)
+        self.focus_button.setToolTip(
+            "Вернуть предыдущую обработку без дополнительного фильтра"
+        )
+        self.focus_mode.activated.connect(self.select_focus)
+        self.focus_power.valueChanged.connect(self.strength.setValue)
+        focus_row = QHBoxLayout()
+        focus_row.addWidget(self.focus_button)
+        focus_row.addWidget(self.focus_mode, 1)
+        proc.insertLayout(3, focus_row)
+        power = QHBoxLayout()
+        power.addWidget(QLabel("Усиление"))
+        power.addWidget(self.focus_power, 1)
+        power.addWidget(self.focus_level)
+        proc.insertLayout(4, power)
+        shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
+        shortcut.activated.connect(self.toggle_focus)
+        self.shortcuts.append(shortcut)
+        quiet = QHBoxLayout()
+        self.quiet_button = QPushButton("Зерно ↓")
+        self.quiet_button.setCheckable(True)
+        self.quiet_button.setToolTip(
+            "Ctrl+Shift+N — адаптивное подавление зерна. Слабые детали могут сгладиться. Для сверки удерживайте пробел на снимке."
+        )
+        self.quiet_power = QSlider(Qt.Orientation.Horizontal)
+        self.quiet_power.setRange(1, 100)
+        self.quiet_value = QLabel()
+        self.quiet_power.setToolTip(
+            "Сила дополнительного фильтра. Работает отдельно от шумоподавления профиля."
+        )
+        for item in (self.quiet_button, self.quiet_power, self.quiet_value):
+            quiet.addWidget(item)
+        proc.insertLayout(5, quiet)
+        self.weld_job = None
+        self.weld_generation = 0
+        self.weld_button = QPushButton("Автошов")
+        self.weld_button.setCheckable(True)
+        self.weld_button.setToolTip(
+            "Ctrl+W — искать область шва при смене кадра. Контур ориентировочный. Пробел на снимке скрывает его."
+        )
+        self.band_width = QSpinBox()
+        self.band_width.setRange(50, 180)
+        self.band_width.setSingleStep(5)
+        self.band_width.setValue(100)
+        self.band_width.setSuffix(" %")
+        self.band_width.setToolTip(
+            "Ширина зоны относительно расчётной. 100 % — исходная ширина."
+        )
+        self.band_width.setEnabled(False)
+        self.band_width.valueChanged.connect(self.change_band)
+        self.weld_button.toggled.connect(self.search_weld)
+        self.weld_note = self.label("Ориентировочная область шва")
+        self.weld_note.setStyleSheet("color:#77dbc8;font-size:11px")
+        self.weld_note.hide()
+        controls = QHBoxLayout()
+        controls.addWidget(self.weld_button, 1)
+        self.jump_weld = self.button("К шву", self.fit_weld)
+        self.jump_weld.setToolTip(
+            "Увеличить область шва · Ctrl+Shift+W. F4 — весь кадр"
+        )
+        self.jump_weld.setEnabled(False)
+        jump = QShortcut(QKeySequence("Ctrl+Shift+W"), self)
+        jump.activated.connect(self.fit_weld)
+        self.shortcuts.append(jump)
+        controls.addWidget(self.jump_weld)
+        controls.addWidget(self.band_width)
+        proc.insertLayout(6, controls)
+        proc.insertWidget(7, self.weld_note)
+        self.setup_bands(proc)
+        self.options.layout().addWidget(
+            self.button("Заменить контур по ROI", self.use_box)
+        )
+        seam_key = QShortcut(QKeySequence("Ctrl+W"), self)
+        seam_key.activated.connect(self.weld_button.click)
+        self.shortcuts.append(seam_key)
+
+        self.quiet_button.toggled.connect(self.quiet_changed)
+        self.quiet_power.valueChanged.connect(self.quiet_changed)
+        key = QShortcut(QKeySequence("Ctrl+Shift+N"), self)
+        key.activated.connect(self.quiet_button.click)
+        self.shortcuts.append(key)
+        self.sync_focus()
+        proc.setSpacing(5)
+        self.statusBar().showMessage(
+            "Ctrl+O   Открыть снимок      ·      Tab   Скрыть панели      ·      F11   Полный экран"
+        )
+
+    def toggle_panels(self):
+        visible = self.left_panel.isHidden()
+        self.left_panel.setVisible(visible)
+        self.tabs.setVisible(visible)
+        self.inspector.setVisible(visible)
+
+    def populate_lines(self, menu, hit):
+        super().populate_lines(menu, hit)
+        if hit is None:
+            return
+        token = self.frame_token
+
+        def choose(index):
+            if token != self.frame_token:
+                return
+            self.gv_dock.show()
+            self.selector.setCurrentIndex(hit)
+            self.band.setCurrentIndex(index)
+
+        menu.addSeparator()
+        for i, width in enumerate(WIDTHS):
+            action = menu.addAction(f"Профиль GV · {width} px")
+            action.triggered.connect(lambda checked=False, j=i: choose(j))
+
+    def start_snr(self):
+        if self.raw is None:
+            return
+        self.tool("roi")
+        self.view.picking = "SNR"
+        self.choose_snr.setText("Щёлкните…")
+        self.statusBar().showMessage(
+            "Щёлкните по центру области SNR. Правая кнопка отменяет выбор."
+        )
+
+    def set_xy(self, x, y):
+        w, h = SIZES[self.size_box.currentIndex()]
+        for spin, value, limit in (
+            (self.sx, x, self.raw.shape[1] - w),
+            (self.sy, y, self.raw.shape[0] - h),
+        ):
+            spin.blockSignals(True)
+            spin.setRange(0, max(0, limit))
+            spin.setValue(value)
+            spin.blockSignals(False)
+
+    def size_changed(self, *args):
+        if self.raw is None:
+            return
+        old = self.view.snr_rect
+        if old:
+            self.place_snr(old[0] + old[2] // 2, old[1] + old[3] // 2)
+        else:
+            self.set_xy(self.sx.value(), self.sy.value())
+
+    def place_snr(self, x, y):
+        if self.raw is None:
+            return
+        w, h = SIZES[self.size_box.currentIndex()]
+        self.set_xy(x - w // 2, y - h // 2)
+        self.measure()
+
+    def measure(self, *args):
+        if self.raw is None:
+            return
+        self.cancel_pick()
+        fr = self.current_record()
+        x, y = self.sx.value(), self.sy.value()
+        w, h = SIZES[self.size_box.currentIndex()]
+        if w > self.raw.shape[1] or h > self.raw.shape[0]:
+            self.view.snr_rect = None
+            self.view.update()
+            self.snr_info.setText("Кадр меньше выбранного окна")
+            return
+        fr["gv_snr"] = [x, y, w, h]
+        self.mark_dirty()
+        self.sync_snr()
+
+    def clear_snr(self):
+        self.cancel_pick()
+        fr = self.current_record()
+        if fr is not None:
+            fr.pop("gv_snr", None)
+            self.mark_dirty()
+        self.sync_snr()
+
+    def sync_snr(self, *args):
+        self.view.snr_rect = None
+        self.view.update()
+        self.snr_info.setText("Выберите размер и укажите центр или координаты.")
+        if (
+            self.raw is None
+            or not self.gv_dock.isVisible()
+            or self.side.currentWidget() != self.snr_page
+        ):
+            return
+        rect = self.current_record().get("gv_snr")
+        if not rect:
+            self.set_xy(0, 0)
+            return
+        x, y, w, h = rect
+        try:
+            m, s, r, med = snr_raw(self.raw, x, y, w, h)
+        except ValueError as exc:
+            self.snr_info.setText(str(exc))
+            return
+        self.size_box.blockSignals(True)
+        self.size_box.setCurrentIndex(SIZES.index((w, h)))
+        self.size_box.blockSignals(False)
+        self.set_xy(x, y)
+        self.view.snr_rect = (x, y, w, h, r)
+        self.snr_info.setText(
+            f"GV {number(m)}    σ {number(s)}\nSNR GV {number(r)}    Медиана по линиям {number(med)}"
+        )
+        self.snr_info.setToolTip(
+            "Среднее / σ по всем пикселям и медиана отношений по короткой стороне. σ с делителем N. При нулевой σ показано тире."
+        )
+
+    def visibility(self, visible):
+        self.gv_button.setChecked(visible)
+        if not visible:
+            self.cancel_pick()
+        self.sync_gv()
+
+    def cancel_pick(self):
+        if self.view.picking:
+            self.tool("pan")
+
+    def tool(self, name):
+        self.view.picking = None
+        if hasattr(self, "choose_snr"):
+            self.choose_snr.setText("Указать центр")
+        super().tool(name)
+        for key, btn in getattr(self, "pointer_buttons", {}).items():
+            btn.setProperty("active", name == key)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.update()
+        if hasattr(self, "a_button"):
+            self.a_button.setText("A · Объект")
+            self.b_button.setText("B · Фон")
+
+    def pick(self, name):
+        if self.raw is None:
+            return
+        self.tool("roi")
+        self.view.picking = name
+        (self.a_button if name == "A" else self.b_button).setText(name + " · Выделите…")
+        self.statusBar().showMessage(
+            "Выделите прямоугольник "
+            + name
+            + " на снимке. Правый клик отменяет выделение."
+        )
+
+    def on_selection(self, kind, data):
+        if kind == "roi" and self.view.picking:
+            fr = self.current_record()
+            if fr is not None and self.raw is not None:
+                fr.setdefault("gv_regions", {})[self.view.picking] = list(data)
+                self.mark_dirty()
+            self.tool("pan")
+            self.refresh_regions()
+            return
+        tab = self.tabs.currentIndex()
+        super().on_selection(kind, data)
+        if kind == "line" and self.gv_dock.isVisible():
+            self.tabs.setCurrentIndex(tab)
+            self.selector.setCurrentIndex(self.selector.count() - 1)
+
+    def fit_weld(self):
+        view = self.view
+        if not view.weld_tracks or view.image is None:
+            return
+        vertical, tracks = view.weld_tracks
+        x0 = min(float(u.min()) for u, v, r in tracks)
+        x1 = max(float(u.max()) for u, v, r in tracks)
+        y0 = min(float((v - r * view.weld_width).min()) for u, v, r in tracks)
+        y1 = max(float((v + r * view.weld_width).max()) for u, v, r in tracks)
+        if vertical:
+            x0, y0, x1, y1 = y0, x0, y1, x1
+        view.center_x = (x0 + x1) / 2
+        view.center_y = (y0 + y1) / 2
+        dx, dy = max(1, x1 - x0), max(1, y1 - y0)
+        if view.rotation % 180:
+            dx, dy = dy, dx
+        view.set_zoom(0.84 * min(view.width() / dx, view.height() / dy))
+        view.setFocus()
+
+    def change_band(self, value):
+        self.view.weld_width = value / 100.0
+        if self.view.weld_tracks and self.raw is not None:
+            self.current_record()["weld_pct"] = value
+            self.mark_dirty()
+            self.changed_shape()
+        self.view.update()
+
+    def reset_weld(self):
+        self.edit_band.setChecked(False)
+        self.edits.clear()
+        self.options.hide()
+        self.view.drag_band = None
+        self.weld_generation += 1
+        if self.weld_job is not None:
+            self.weld_job.cancel()
+            self.weld_job = None
+        self.jump_weld.setEnabled(False)
+        self.view.weld_tracks = None
+        self.find_hints()
+        self.view.update()
+        self.band_width.setEnabled(False)
+        self.weld_note.setVisible(self.weld_button.isChecked())
+        self.weld_note.setText("Ожидание снимка")
+
+    def search_weld(self, *args):
+        self.reset_weld()
+        if self.raw is not None and self.inside_only.isChecked():
+            self.render_band()
+        if self.raw is None or not self.weld_button.isChecked():
+            return
+        fr = self.current_record()
+        self.band_width.setValue(fr.get("weld_pct", 100))
+        key = (self.frame_token, self.weld_generation)
+        self.weld_note.setText("Поиск по исходным GV…")
+
+        def finish(result, message=None):
+            if key != (self.frame_token, self.weld_generation):
+                return
+            self.weld_job = None
+            self.view.weld_tracks = WeldTools.arrays(result)
+            self.ready_shape()
+            self.view.weld_hidden = self.space_held
+            self.view.update()
+            self.jump_weld.setEnabled(result is not None)
+            self.band_width.setEnabled(result is not None)
+            if result is None:
+                self.weld_note.setText(
+                    message or "Шов не найден уверенно. Проверьте кадр вручную."
+                )
+            else:
+                self.weld_note.setText(f"Зон: {len(result[1])}  ·  Проверьте контуры")
+
+        if fr.get("manual_weld"):
+            finish(fr["manual_weld"])
+            self.weld_note.setText("Ручные границы · сохранены для кадра")
+            return
+        self.weld_job = self.submit(
+            WeldRegion.locate,
+            (self.raw, self.frames[self.index]["photo"]),
             finish,
-            failed,
+            lambda reason: finish(None, "Ошибка поиска: " + reason),
             background=True,
         )
+
+    def update_source_info(self):
+        super().update_source_info()
+        self.search_weld()
+
+    def refresh_image(self):
+        self.view.weld_hidden = self.space_held
+        super().refresh_image()
+
+    def select_file(self, *args):
+        self.cancel_pick()
+        token = self.file_token
+        super().select_file(*args)
+        if token != self.file_token:
+            self.reset_weld()
+        self.sync_gv()
+
+    def select_frame(self, index):
+        self.cancel_pick()
+        token = self.frame_token
+        super().select_frame(index)
+        if token != self.frame_token:
+            self.reset_weld()
+        self.sync_gv()
+
+    def update_measurements(self):
+        super().update_measurements()
+        self.sync_gv()
+
+    def sync_gv(self):
+        if not hasattr(self, "gv_button"):
+            return
+        fr = self.current_record()
+        ready = self.raw is not None and fr is not None
+        for widget in (self.side, self.new_line, self.selector):
+            widget.setEnabled(ready)
+        for control, value in (
+            (self.filter_mode, fr.get("gv_filter", 0) if ready else 0),
+            (self.strength, fr.get("gv_strength", 60) if ready else 60),
+        ):
+            control.blockSignals(True)
+            if control is self.filter_mode:
+                control.setCurrentIndex(value)
+            else:
+                control.setValue(value)
+            control.blockSignals(False)
+        self.amount.setText(f"{self.strength.value()} %")
+        self.strength.setEnabled(self.filter_mode.currentIndex() > 0)
+        self.sync_focus()
+        old = self.selector.currentData()
+        self.selector.blockSignals(True)
+        self.selector.clear()
+        if ready and self.gv_dock.isVisible():
+            for i, line in enumerate(fr["lines"], 1):
+                self.selector.addItem(f"Линия № {i}", tuple(line))
+            idx = next(
+                (i for i, line in enumerate(fr["lines"]) if tuple(line) == old),
+                self.selector.count() - 1,
+            )
+            self.selector.setCurrentIndex(idx)
+        self.selector.blockSignals(False)
+        self.sync_snr()
+        self.refresh_profile()
+        self.refresh_regions()
+
+    def refresh_profile(self, *args):
+        self.view.marker = None
+        self.view.update()
+        self.csv_button.setEnabled(False)
+        self.copy_button.setEnabled(False)
+        self.graph.bounds = None
+        self.graph.assign(None, 0)
+        self.readout.setText(
+            "GV до обработки · Шаг вдоль линии до 1 px. Повторные пиксели возможны."
+        )
+        self.summary.setText("Выберите снимок" if self.raw is None else "Нужна линия")
+        if self.raw is None or self.selector.currentIndex() < 0:
+            return
+        try:
+            data = profile(
+                self.raw, self.selector.currentData(), WIDTHS[self.band.currentIndex()]
+            )
+        except ValueError as exc:
+            self.summary.setText(str(exc))
+            return
+        if self.axis.currentIndex() == 1:
+            self.graph.bounds = tuple(self.stats[:2])
+        elif self.axis.currentIndex() == 2:
+            self.graph.bounds = (
+                min(0.0, float(data[3].min())),
+                max(0.0, float(data[3].max())),
+            )
+        self.copy_button.setEnabled(True)
+        self.graph.assign(data, self.scale.value())
+        self.csv_button.setEnabled(True)
+        g = data[3]
+        self.summary.setText(
+            f"GV   min {number(g.min())}    max {number(g.max())}    среднее {number(g.mean())}"
+        )
+        self.inspect_sample(-1)
+
+    def inspect_sample(self, i):
+        data = self.graph.data
+        self.view.marker = None
+        if data is not None:
+            d, x, y, g = data
+            if i >= 0:
+                self.view.marker = (int(x[i]), int(y[i]))
+                mm = (
+                    f"   {number(d[i]*self.graph.scale)} мм" if self.graph.scale else ""
+                )
+                self.readout.setText(
+                    f"{number(d[i])} px{mm}     X {x[i]}    Y {y[i]}     GV {g[i]:.9g}"
+                )
+            else:
+                self.readout.setText(
+                    f"{len(g)} отсчётов  ·  Размах GV {number(np.ptp(g))}  ·  Наведите курсор на график"
+                )
+        self.view.update()
+
+    def copy_samples(self):
+        if self.graph.data is None:
+            return
+        scale = self.graph.scale
+        rows = ["Экспозиция\tЛиния\tПуть px\tПуть мм\tX px\tY px\tGV"]
+        width = WIDTHS[self.band.currentIndex()]
+        if width > 1:
+            rows[0] = rows[0][:-2] + f"Среднее GV, полоса {width} px"
+        for d, x, y, g in zip(*self.graph.data):
+            values = (
+                self.index + 1,
+                self.selector.currentIndex() + 1,
+                float(d),
+                float(d * scale) if scale else "",
+                int(x),
+                int(y),
+                float(g),
+            )
+            rows.append("\t".join(str(v).replace(".", ",") for v in values))
+        QApplication.clipboard().setText("\n".join(rows))
+        self.statusBar().showMessage(
+            f"Профиль скопирован. Отсчётов: {len(rows)-1}", 3000
+        )
+
+    def save_profile_csv(self):
+        if self.graph.data is None:
+            return
+        i = self.selector.currentIndex() + 1
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Профиль GV в новый CSV",
+            str(Path.home() / f"{self.path.stem}_E{self.index+1}_L{i}.csv"),
+            "CSV (*.csv)",
+        )
+        if not dest:
+            return
+        try:
+            dv.verify_source(self.path, self.stamp)
+            export_profile(
+                dest,
+                self.graph.data,
+                self.graph.scale,
+                self.index + 1,
+                i,
+                WIDTHS[self.band.currentIndex()],
+            )
+            self.statusBar().showMessage("Профиль GV сохранён", 3000)
+        except FileExistsError:
+            self.error("Файл существует. Выберите новое имя.")
+        except Exception as exc:
+            self.error(exc)
+
+    def clear_regions(self):
+        fr = self.current_record()
+        self.cancel_pick()
+        if fr is not None:
+            fr.pop("gv_regions", None)
+            self.mark_dirty()
+        self.refresh_regions()
+
+    def refresh_regions(self):
+        fr = self.current_record()
+        regions = (
+            fr.get("gv_regions", {})
+            if self.raw is not None and fr and self.gv_dock.isVisible()
+            else {}
+        )
+        self.view.regions = regions
+        self.view.update()
+        stats = {}
+        for name, label in self.stats_labels.items():
+            label.setText(name + "   Выделите область")
+            if name in regions:
+                try:
+                    stats[name] = region_stats(self.raw, regions[name])
+                except ValueError:
+                    label.setText(name + "   Проверьте границы")
+                    continue
+                n, m, s = stats[name]
+                label.setText(f"{name}   GV {number(m)}    σ {number(s)}    {n} px")
+        self.result.setText("Выделите объект A и фон B на одном кадре.")
+        if len(stats) == 2:
+            delta, pct = contrast(stats["A"], stats["B"])
+            text = number(pct) + " %" if pct is not None else "не определён (B = 0)"
+            ratio = cnr(stats["A"], stats["B"])
+            display = number(ratio) if ratio is not None else "не определён (σ B = 0)"
+            self.result.setText(
+                f"ΔGV  {number(delta)}    ·    Контраст  {text}\nCNR (A/B)  {display}"
+            )
+
+    def sync_quiet(self):
+        fr = self.current_record() if self.raw is not None else None
+        enabled = bool(fr and fr.get("quiet_on", False))
+        amount = int((fr or {}).get("quiet_power", 30))
+        for widget, value, setter in (
+            (self.quiet_button, enabled, self.quiet_button.setChecked),
+            (self.quiet_power, amount, self.quiet_power.setValue),
+        ):
+            old = widget.blockSignals(True)
+            setter(value)
+            widget.blockSignals(old)
+        self.quiet_button.setEnabled(fr is not None)
+        self.quiet_power.setEnabled(enabled)
+        self.quiet_value.setText(
+            f"{self.quiet_power.value()} %" if enabled else "выкл."
+        )
+
+    def quiet_changed(self, *args):
+        fr = self.current_record()
+        if self.raw is None or fr is None:
+            return
+        fr["quiet_on"] = self.quiet_button.isChecked()
+        fr["quiet_power"] = self.quiet_power.value()
+        self.sync_quiet()
+        self.queue_render()
+        if self.sender() is self.quiet_button:
+            self.view.setFocus()
+
+    def sync_focus(self):
+        if not hasattr(self, "focus_mode"):
+            return
+        ready = self.raw is not None and self.current_record() is not None
+        mode = self.filter_mode.currentIndex()
+        self.sync_quiet()
+        self.focus_mode.setEnabled(ready)
+        self.focus_mode.setCurrentIndex(mode)
+        self.focus_power.blockSignals(True)
+        self.focus_power.setValue(self.strength.value())
+        self.focus_power.blockSignals(False)
+        self.focus_level.setText(f"{self.strength.value()} %")
+        self.focus_button.setText("Выкл · Ctrl+E" if mode else "Усилить · Ctrl+E")
+        self.focus_button.setEnabled(ready)
+        self.focus_power.setEnabled(ready and mode > 0)
+
+    def select_focus(self, mode):
+        if mode and not self.strength.value():
+            self.strength.setValue(60)
+        self.filter_mode.setCurrentIndex(mode)
+        self.view.setFocus()
+
+    def toggle_focus(self):
+        fr = self.current_record()
+        if self.raw is None or fr is None:
+            return
+        mode = fr.get("gv_last_mode", 4)
+        self.select_focus(
+            0
+            if self.filter_mode.currentIndex()
+            else (mode if mode in range(1, len(FILTERS)) else 4)
+        )
+
+    def apply_profile(self, name):
+        if name == "Оригинал" and hasattr(self, "filter_mode"):
+            self.filter_mode.setCurrentIndex(0)
+            self.quiet_button.setChecked(False)
+        super().apply_profile(name)
+
+    def filter_changed(self, *args):
+        fr = self.current_record()
+        if self.raw is None or fr is None:
+            return
+        fr["gv_filter"] = self.filter_mode.currentIndex()
+        fr["gv_strength"] = self.strength.value()
+        self.strength.setEnabled(bool(fr["gv_filter"]))
+        self.amount.setText(f"{fr['gv_strength']} %")
+        if fr["gv_filter"]:
+            fr["gv_last_mode"] = fr["gv_filter"]
+        self.sync_focus()
+        self.queue_render()
+
+    def submit(self, function, arguments, success, failure=None, background=False):
+        if function is dv.process_image:
+            fr = self.current_record() or {}
+            mode = fr.get("gv_filter", 0)
+            strength = fr.get("gv_strength", 40)
+            if self.inside_only.isChecked() and self.weld_button.isChecked():
+                arguments = (
+                    self.original,
+                    self.view.weld_tracks,
+                    self.view.weld_width,
+                    fr.get("quiet_power", 30) if fr.get("quiet_on") else 0,
+                    mode,
+                    strength,
+                    *arguments,
+                )
+                function = render_inside
+            elif fr.get("quiet_on"):
+                arguments = (fr.get("quiet_power", 30), mode, strength, *arguments)
+                function = render_quiet
+            elif mode in (1, 2, 3, 4, 5) and strength:
+                arguments = (mode, strength, *arguments)
+                function = render_filtered
+        return super().submit(function, arguments, success, failure, background)
+
+    def update_title(self):
+        super().update_title()
+        fr = self.current_record()
+        if self.raw is not None and fr and not self.space_held:
+            mode = fr.get("gv_filter", 0)
+            strength = fr.get("gv_strength", 40)
+            if mode in (1, 2, 3, 4, 5) and strength:
+                self.title_label.setText(
+                    self.title_label.text() + f"  ·  {FILTERS[mode]} {strength}%"
+                )
+
+            if fr.get("quiet_on"):
+                self.title_label.setText(
+                    self.title_label.text()
+                    + f"  ·  Зерно ↓ {fr.get('quiet_power',30)}%"
+                )
+
+            if self.inside_only.isChecked() and self.weld_button.isChecked():
+                self.title_label.setText(
+                    self.title_label.text()
+                    + (
+                        " · Только шов"
+                        if self.view.weld_tracks
+                        else " · Оригинал без зоны"
+                    )
+                )
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("RedUsersLab152Preview")
+    app.setOrganizationName("DefectVisionNDT")
+    app.setApplicationDisplayName("RedUsersLab")
+    app.setApplicationVersion(VERSION)
+    app.setStyle("Fusion")
+    app.setStyleSheet(dv.STYLE)
+    sys.excepthook = dv.exception_hook
+    window = RedUsersLab153()
+    window.showMaximized()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
