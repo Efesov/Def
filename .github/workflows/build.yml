@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.3 Windows x64
+name: Build RedUsersLab 1.5.3.1 Windows x64
 on:
   workflow_dispatch:
   push:
@@ -340,7 +340,7 @@ jobs:
               assert gv.contrast(a,(1,4,0))==(4,100)
               assert gv.contrast(a,(1,0,0))==(8,None)
               baseline = window.raw.copy()
-              for mode in (1,2,3):
+              for mode in (1,2,3,4,5):
                   window.filter_mode.setCurrentIndex(mode)
                   window.render_timer.stop()
                   window.render()
@@ -387,11 +387,13 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.3 | Industrial Digital Radiography
+          RedUsersLab 1.5.3.1 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
           Ctrl+G opens raw GV profiles, A/B contrast and display filters.
+          Ctrl+E toggles display enhancement. Verify with original (hold Space).
+          Display filters may amplify noise and create halos. No AI detection.
           Ctrl+J opens the archive. XLSX import is read-only.
           Ctrl+Shift+J imports confirmed journal data into empty fields.
           Ctrl+M toggles measurement labels.
@@ -414,7 +416,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.3-Windows-x64
+          name: RedUsersLab-1.5.3.1-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
