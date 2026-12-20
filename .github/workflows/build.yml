@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.3.1 Windows x64
+name: Build RedUsersLab 1.5.3.2 Windows x64
 on:
   workflow_dispatch:
   push:
@@ -349,6 +349,24 @@ jobs:
                   assert window.processed.dtype==np.uint8
                   np.testing.assert_array_equal(window.raw,baseline)
                   np.testing.assert_array_equal(window.graph.data[3],values)
+              prior = window.processed.copy()
+              for active in (True,False):
+                  window.quiet_button.click()
+                  assert window.quiet_button.isChecked() == active
+                  window.render_timer.stop()
+                  window.render()
+                  window.render_future.result(timeout=15)
+                  window.poll_jobs()
+                  np.testing.assert_array_equal(window.raw,baseline)
+                  np.testing.assert_array_equal(window.graph.data[3],values)
+              np.testing.assert_array_equal(window.processed,prior)
+              grain=np.random.default_rng(42).integers(118,139,(128,160),dtype=np.uint8)
+              grain[50,50]=40
+              grain[80,80]=230
+              filtered=gv.suppress_grain(grain,grain.astype(np.uint16)*100,55)
+              assert filtered[:40].std()<grain[:40].std()
+              assert filtered[50,50]==40 and filtered[80,80]==230
+              print("Adaptive grain checks passed.")
               gv.export_profile(root/'profile.csv',window.graph.data,window.graph.scale,1,1)
               assert len((root/'profile.csv').read_text(encoding="utf-8-sig").splitlines())==82
               window.gv_button.click()
@@ -387,11 +405,12 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.3.1 | Industrial Digital Radiography
+          RedUsersLab 1.5.3.2 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
           Ctrl+G opens raw GV profiles, A/B contrast and display filters.
+          Ctrl+Shift+N toggles adaptive grain suppression per exposure.
           Ctrl+E toggles display enhancement. Verify with original (hold Space).
           Display filters may amplify noise and create halos. No AI detection.
           Ctrl+J opens the archive. XLSX import is read-only.
@@ -416,7 +435,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.3.1-Windows-x64
+          name: RedUsersLab-1.5.3.2-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
