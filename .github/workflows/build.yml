@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.2-preview Windows x64
+name: Build RedUsersLab 1.5.3 Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab"
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools"
 
       - name: Test image processing
         shell: pwsh
@@ -124,7 +124,7 @@ jobs:
           from PySide6.QtWidgets import QApplication
           import RedUsersLab as module
           app = QApplication([])
-          app.setApplicationName("RedUsersLabBuildTest152")
+          app.setApplicationName("RedUsersLabBuildTest153")
           app.setOrganizationName("RedUsersLabBuildTest")
           window = module.RedUsersLab151()
           window.show()
@@ -158,6 +158,7 @@ jobs:
           import DefectVision as dv
           import RedUsersLab as rul
           import DefectCards as cards
+          import GVTools as gv
 
           def fixture(path):
               meta = FileMetaDataset()
@@ -189,13 +190,13 @@ jobs:
               return patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes)
 
           app = QApplication([])
-          app.setApplicationName("RedUsersLabTest152_" + str(time.time_ns()))
+          app.setApplicationName("RedUsersLabTest153_" + str(time.time_ns()))
           app.setOrganizationName("RedUsersLabBuildTest")
           app.setStyle("Fusion")
           app.setStyleSheet(dv.STYLE)
           errors = []
           sys.excepthook = lambda *exc: (traceback.print_exception(*exc), errors.append(str(exc[1])))
-          window = cards.RedUsersLab152()
+          window = gv.RedUsersLab153()
           window.error = lambda msg: errors.append(str(msg))
           window.info_message = lambda msg: None
           window.show()
@@ -318,6 +319,43 @@ jobs:
               assert window.output.toPlainText()=="(341-349)Aa0,6x2,0<;;"
               assert window.current_record()["defect_cards"][0]["exposure"]==1
               assert window.journal_u.toPlainText()==row[20]
+
+              window.gv_button.click()
+              app.processEvents()
+              assert window.gv_dock.isVisible()
+              window.selector.setCurrentIndex(0)
+              dist, xs, ys, values = window.graph.data
+              assert len(dist)==81 and dist[-1]==80
+              np.testing.assert_array_equal(values,expected[0][20,10:91])
+              assert window.graph.scale==0.125
+              window.inspect_sample(20)
+              assert window.view.marker==(30,20)
+              for key, rect in [('A',[2,3,7,9]),('B',[30,30,40,40])]:
+                  window.pick(key)
+                  window.on_selection('roi',rect)
+              assert len(window.view.regions)==2
+              assert window.current_record()['roi'] is None
+              a = gv.region_stats(np.array([[6,10]]),[0,0,2,1])
+              assert a==(2,8,2)
+              assert gv.contrast(a,(1,4,0))==(4,100)
+              assert gv.contrast(a,(1,0,0))==(8,None)
+              baseline = window.raw.copy()
+              for mode in (1,2,3):
+                  window.filter_mode.setCurrentIndex(mode)
+                  window.render_timer.stop()
+                  window.render()
+                  window.render_future.result(timeout=15)
+                  window.poll_jobs()
+                  assert window.processed.dtype==np.uint8
+                  np.testing.assert_array_equal(window.raw,baseline)
+                  np.testing.assert_array_equal(window.graph.data[3],values)
+              gv.export_profile(root/'profile.csv',window.graph.data,window.graph.scale,1,1)
+              assert len((root/'profile.csv').read_text(encoding="utf-8-sig").splitlines())==82
+              window.gv_button.click()
+              app.processEvents()
+              assert not window.view.regions and not window.gv_dock.isVisible()
+              assert not errors,errors
+              print('GV, contrast and enhancement checks passed.')
               print("Defect cards and ruler tests passed")
               assert path.read_bytes() == original and xlsx.read_bytes() == before
               assert window.close()
@@ -339,7 +377,7 @@ jobs:
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
-          --copy-metadata pylibjpeg-openjpeg DefectCards.py
+          --copy-metadata pylibjpeg-openjpeg GVTools.py
 
       - name: Create portable folders
         shell: pwsh
@@ -349,10 +387,11 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.2-preview | Industrial Digital Radiography
+          RedUsersLab 1.5.3 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
-          Separate preview data directory. Ctrl+K opens defect cards.
+          Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
+          Ctrl+G opens raw GV profiles, A/B contrast and display filters.
           Ctrl+J opens the archive. XLSX import is read-only.
           Ctrl+Shift+J imports confirmed journal data into empty fields.
           Ctrl+M toggles measurement labels.
@@ -375,7 +414,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.2-preview-Windows-x64
+          name: RedUsersLab-1.5.3-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
