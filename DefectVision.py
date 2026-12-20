@@ -7,6 +7,7 @@ import json
 import html
 import hashlib
 import traceback
+import shutil
 
 from pathlib import Path
 from datetime import datetime
@@ -21,6 +22,10 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
     QStandardPaths,
+    QSize,
+    QRectF,
+    QEvent,
+    QPointF,
 )
 
 from PySide6.QtGui import (
@@ -33,6 +38,7 @@ from PySide6.QtGui import (
     QKeySequence,
     QTextDocument,
     QPdfWriter,
+    QIcon,
 )
 
 from PySide6.QtWidgets import (
@@ -41,10 +47,13 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
+    QGridLayout,
     QFormLayout,
     QPushButton,
     QLabel,
     QListWidget,
+    QListWidgetItem,
+    QListView,
     QFileDialog,
     QGraphicsView,
     QGraphicsScene,
@@ -60,11 +69,12 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QSplitter,
     QTabWidget,
-    QListWidgetItem,
+    QProgressDialog,
+    QAbstractSpinBox,
 )
 
 
-APP_NAME = "DefectVision NDT PRO 1.3"
+APP_NAME = "DefectVision NDT PRO 1.4"
 
 DCM_FORMATS = {
     ".dcm",
@@ -106,22 +116,9 @@ VALID_VR = {
 ITEM = (0xFFFE, 0xE000)
 ITEM_END = (0xFFFE, 0xE00D)
 SEQ_END = (0xFFFE, 0xE0DD)
+
 GRAY_SEQUENCE = (0x2020, 0x0110)
 PIXEL_DATA = (0x7FE0, 0x0010)
-
-DEFAULT_SETTINGS = {
-    "gamma": 128,
-    "shift": 1900,
-    "width": 4500,
-    "sharp": 0,
-    "noise": 0,
-    "local": 0,
-    "mode": 0,
-    "negative": False,
-    "flip_v": False,
-    "flip_h": False,
-    "rotation": 0,
-}
 
 MODES = [
     "Оригинал / окно",
@@ -130,8 +127,66 @@ MODES = [
     "Выравнивание MAX",
     "Высокая энергия",
     "Выравнивание PRO",
+    "AUTO РК",
+    "MAX II",
+    "Высокая энергия II",
+    "PRO MultiScale",
+    "WELD — сварной шов",
+    "IQI — эталон",
 ]
 
+DEFAULT_SETTINGS = {
+    "gamma": 128,
+    "shift": 1900,
+    "width": 4500,
+    "sharp": 0,
+    "noise": 0,
+    "local": 0,
+    "fine": 100,
+    "medium": 100,
+    "halo": 50,
+    "background": 90,
+    "mode": 0,
+    "negative": False,
+    "flip_v": False,
+    "flip_h": False,
+    "rotation": 0,
+}
+
+# mode, gamma, shift, width, sharp, noise, local
+
+PROFILES = {
+    "Оригинал": (0, 128, 1900, 4500, 0, 0, 0),
+    "AUTO РК": (6, 128, 1900, 4400, 12, 8, 10),
+    "MAX": (3, 128, 1900, 4500, 15, 5, 5),
+    "Энергия": (4, 128, 1900, 4500, 20, 10, 10),
+    "PRO": (5, 128, 1900, 4500, 15, 10, 12),
+    "MAX II": (7, 105, 2100, 3600, 30, 5, 15),
+    "Энергия II": (8, 120, 1980, 3900, 22, 8, 10),
+    "MultiScale": (9, 120, 1950, 3900, 20, 5, 12),
+    "Малый диаметр": (3, 95, 2200, 3200, 43, 5, 20),
+    "Большой диаметр": (5, 115, 1950, 3500, 30, 5, 20),
+    "WELD": (10, 120, 1900, 3800, 18, 5, 10),
+    "IQI": (11, 128, 1900, 4000, 10, 0, 0),
+}
+
+CARD_FIELDS = [
+    ("joint", "Стык"),
+    ("line", "Линия"),
+    ("diameter", "Диаметр"),
+    ("thickness", "Толщина"),
+    ("welder", "Клеймо"),
+    ("report", "Заключение"),
+    ("standard", "НД контроля"),
+    ("acceptance", "НД оценки"),
+    ("customer", "Заказчик"),
+    ("equipment", "Оборудование"),
+]
+
+
+# ==========================================================
+# ЧТЕНИЕ DICONDE / DICOM
+# ==========================================================
 
 def file_stamp(path):
     stat = Path(path).stat()
@@ -149,51 +204,36 @@ def read_element(data, pos, limit=None):
     if pos < 0 or pos + 8 > limit:
         return None
 
-    group, number = struct.unpack_from(
-        "<HH", data, pos
-    )
+    group, number = struct.unpack_from("<HH", data, pos)
 
     if group == 0xFFFE:
-        length = struct.unpack_from(
-            "<I", data, pos + 4
-        )[0]
-
-        return {
-            "tag": (group, number),
-            "vr": "ITEM",
-            "pos": pos,
-            "start": pos + 8,
-            "length": length,
-            "end": pos + 8 + length,
-            "undefined": length == 0xFFFFFFFF,
-        }
-
-    vr = data[pos + 4:pos + 6].decode(
-        "ascii", errors="ignore"
-    )
-
-    if vr not in VALID_VR:
-        return None
-
-    if vr in LONG_VR:
-        if pos + 12 > limit:
-            return None
-
-        if data[pos + 6:pos + 8] != b"\x00\x00":
-            return None
-
-        length = struct.unpack_from(
-            "<I", data, pos + 8
-        )[0]
-
-        header = 12
-
-    else:
-        length = struct.unpack_from(
-            "<H", data, pos + 6
-        )[0]
-
+        vr = "ITEM"
         header = 8
+        length = struct.unpack_from("<I", data, pos + 4)[0]
+    else:
+        vr = data[pos + 4:pos + 6].decode(
+            "ascii", errors="ignore"
+        )
+
+        if vr not in VALID_VR:
+            return None
+
+        if vr in LONG_VR:
+            if pos + 12 > limit:
+                return None
+
+            if data[pos + 6:pos + 8] != b"\x00\x00":
+                return None
+
+            length = struct.unpack_from(
+                "<I", data, pos + 8
+            )[0]
+            header = 12
+        else:
+            length = struct.unpack_from(
+                "<H", data, pos + 6
+            )[0]
+            header = 8
 
     return {
         "tag": (group, number),
@@ -229,10 +269,11 @@ def read_spacing(value):
         return None
 
     try:
-        if isinstance(value, str):
-            parts = value.split("\\")
-        else:
-            parts = list(value)
+        parts = (
+            value.split("\\")
+            if isinstance(value, str)
+            else list(value)
+        )
 
         values = [float(v) for v in parts]
 
@@ -244,7 +285,6 @@ def read_spacing(value):
             )
         ):
             return values
-
     except Exception:
         pass
 
@@ -365,8 +405,9 @@ def build_dissoft_index(path, diagnostic):
                     elem["tag"] == (0x0002, 0x0000)
                     and elem["length"] == 4
                 ):
-                    declared_end = elem["end"] + (
-                        struct.unpack_from(
+                    declared_end = (
+                        elem["end"]
+                        + struct.unpack_from(
                             "<I", data, elem["start"]
                         )[0]
                     )
@@ -399,8 +440,7 @@ def build_dissoft_index(path, diagnostic):
                 if elem["tag"] == GRAY_SEQUENCE:
                     if elem["vr"] != "SQ":
                         raise ValueError(
-                            "Некорректный тип "
-                            "Basic Grayscale Image Sequence."
+                            "Некорректный тип SQ."
                         )
 
                     sequence = elem
@@ -420,13 +460,11 @@ def build_dissoft_index(path, diagnostic):
             if sequence is None:
                 return None
 
-            diagnostic.append(
-                "Basic Grayscale Image Sequence: найдена"
-            )
-
-            diagnostic.append(
-                f"Коэффициент сжатия: {ratio or 'нет данных'}"
-            )
+            diagnostic.extend([
+                "Basic Grayscale Image Sequence: найдена",
+                f"Тег коэффициента сжатия: {ratio or 'нет'}",
+                "История сжатия не подтверждена.",
+            ])
 
             limit = (
                 size
@@ -442,8 +480,8 @@ def build_dissoft_index(path, diagnostic):
             pos = sequence["start"]
             closed = not sequence["undefined"]
 
-            pixel_signature = (
-                tag_bytes(0x7FE0, 0x0010)
+            signature = (
+                tag_bytes(*PIXEL_DATA)
                 + b"OW\x00\x00"
             )
 
@@ -484,8 +522,7 @@ def build_dissoft_index(path, diagnostic):
 
                 if len(frames) >= MAX_EXPOSURES:
                     raise ValueError(
-                        "Более 30 экспозиций. "
-                        "Файл не загружен частично."
+                        "Более 30 экспозиций."
                     )
 
                 item_limit = (
@@ -508,15 +545,14 @@ def build_dissoft_index(path, diagnostic):
                 )
 
                 pixel_pos = data.find(
-                    pixel_signature,
+                    signature,
                     item["start"],
                     search_end,
                 )
 
                 if pixel_pos < 0:
                     raise ValueError(
-                        f"Не найден Pixel Data для "
-                        f"экспозиции {len(frames) + 1}."
+                        "Не найден Pixel Data."
                     )
 
                 pixel = read_element(
@@ -547,8 +583,7 @@ def build_dissoft_index(path, diagnostic):
                         not in (0, 0xFFFFFFFF)
                     ):
                         raise ValueError(
-                            "Не подтверждён конец Item "
-                            "после массива пикселей."
+                            "Не подтверждён конец Item."
                         )
 
                     next_pos = delimiter["start"]
@@ -570,12 +605,10 @@ def build_dissoft_index(path, diagnostic):
                                 "Не подтверждена граница "
                                 "следующей экспозиции."
                             )
-
                 else:
                     if pixel["end"] != item_limit:
                         raise ValueError(
-                            "Неожиданные данные "
-                            "после Pixel Data."
+                            "Лишние данные после Pixel Data."
                         )
 
                     next_pos = item_limit
@@ -593,35 +626,22 @@ def build_dissoft_index(path, diagnostic):
 
                     if not field:
                         raise ValueError(
-                            f"Не найден тег "
-                            f"(0028,{number:04X})."
+                            f"Нет тега (0028,{number:04X})."
                         )
 
                     return struct.unpack_from(
                         "<H", data, field["start"]
                     )[0]
 
+                def text(number):
+                    return element_text(
+                        data,
+                        fields.get((0x0028, number)),
+                    )
+
                 rows = us(0x0010)
                 cols = us(0x0011)
-                allocated = us(0x0100)
-                stored = us(0x0101)
-                highbit = us(0x0102)
-                representation = us(0x0103)
-                samples = us(0x0002)
-
-                photo = element_text(
-                    data,
-                    fields.get((0x0028, 0x0004)),
-                )
-
-                frame_text = element_text(
-                    data,
-                    fields.get((0x0028, 0x0008)),
-                )
-
-                number_of_frames = int(
-                    frame_text or "1"
-                )
+                photo = text(0x0004)
 
                 if (
                     rows <= 0
@@ -633,16 +653,16 @@ def build_dissoft_index(path, diagnostic):
                     )
 
                 if (
-                    allocated != 16
-                    or stored != 16
-                    or highbit != 15
-                    or representation != 0
-                    or samples != 1
-                    or number_of_frames != 1
+                    us(0x0100) != 16
+                    or us(0x0101) != 16
+                    or us(0x0102) != 15
+                    or us(0x0103) != 0
+                    or us(0x0002) != 1
+                    or int(text(0x0008) or "1") != 1
                 ):
                     raise ValueError(
-                        "Формат экспозиции отличается "
-                        "от проверяемого uint16."
+                        "Ожидалось однокадровое "
+                        "изображение uint16."
                     )
 
                 if photo not in (
@@ -653,19 +673,14 @@ def build_dissoft_index(path, diagnostic):
                         "Неизвестная фотометрия."
                     )
 
-                expected = rows * cols * 2
-
-                if pixel["length"] != expected:
+                if pixel["length"] != rows * cols * 2:
                     raise ValueError(
                         "Размер Pixel Data не совпадает "
-                        "с разрешением изображения."
+                        "с разрешением."
                     )
 
                 spacing = read_spacing(
-                    element_text(
-                        data,
-                        fields.get((0x0028, 0x0030)),
-                    )
+                    text(0x0030)
                 )
 
                 detector = read_spacing(
@@ -673,16 +688,6 @@ def build_dissoft_index(path, diagnostic):
                         data,
                         fields.get((0x0018, 0x1164)),
                     )
-                )
-
-                slope = element_text(
-                    data,
-                    fields.get((0x0028, 0x1053)),
-                )
-
-                intercept = element_text(
-                    data,
-                    fields.get((0x0028, 0x1052)),
                 )
 
                 frame = {
@@ -694,72 +699,53 @@ def build_dissoft_index(path, diagnostic):
                     "photo": photo,
                     "spacing": spacing,
                     "detector": detector,
-                    "bits": stored,
+                    "bits": 16,
                     "ratio": ratio,
-                    "slope": slope,
-                    "intercept": intercept,
+                    "slope": text(0x1053),
+                    "intercept": text(0x1052),
+                    "lossy": text(0x2110),
                 }
 
                 frames.append(frame)
 
-                diagnostic.append("")
-                diagnostic.append(
-                    f"Экспозиция №{len(frames)}"
-                )
-                diagnostic.append(
-                    f"Размер: {cols} x {rows}"
-                )
-                diagnostic.append(
-                    f"Фотометрия: {photo}"
-                )
-                diagnostic.append(
-                    f"Pixel Data: {pixel['start']}"
-                )
-                diagnostic.append(
-                    f"Байт: {pixel['length']}"
-                )
-                diagnostic.append(
-                    f"Pixel Spacing: {spacing}"
-                )
-                diagnostic.append(
-                    f"Imager Pixel Spacing: {detector}"
-                )
-                diagnostic.append(
-                    f"Rescale Slope: {slope or 'нет'}"
-                )
-                diagnostic.append(
+                diagnostic.extend([
+                    "",
+                    f"Экспозиция №{len(frames)}",
+                    f"Размер: {cols} x {rows}",
+                    f"Фотометрия: {photo}",
+                    f"Pixel Data: {pixel['start']}",
+                    f"Конец массива: {pixel['end']}",
+                    f"Байт: {pixel['length']}",
+                    f"Pixel Spacing: {spacing}",
+                    f"Imager Pixel Spacing: {detector}",
+                    f"Rescale Slope: {frame['slope'] or 'нет'}",
                     f"Rescale Intercept: "
-                    f"{intercept or 'нет'}"
-                )
+                    f"{frame['intercept'] or 'нет'}",
+                    f"Lossy Compression: "
+                    f"{frame['lossy'] or 'нет данных'}",
+                ])
 
                 pos = next_pos
 
             if not closed:
                 raise ValueError(
-                    "Последовательность изображений "
-                    "не завершена."
+                    "Последовательность не завершена."
                 )
 
             if not frames:
                 raise ValueError(
-                    "Не найдено ни одной экспозиции."
+                    "Нет экспозиций."
                 )
 
-            diagnostic.append("")
-            diagnostic.append(
-                f"Экспозиций: {len(frames)}"
-            )
-            diagnostic.append(
+            diagnostic.extend([
+                "",
+                f"Экспозиций: {len(frames)}",
                 f"Неинтерпретированный остаток: "
-                f"{size - pos} байт"
-            )
-            diagnostic.append(
-                "Режим: проверочное чтение Дисофт64."
-            )
-            diagnostic.append(
+                f"{size - pos} байт",
+                "Режим: проверочное чтение Дисофт64.",
                 "Вложенные служебные SQ "
-                "полностью не интерпретированы."
-            )
+                "полностью не интерпретированы.",
+            ])
 
     return frames
 
@@ -783,7 +769,6 @@ def build_index(path, diagnostic):
 
         rows = int(getattr(ds, "Rows", 0))
         cols = int(getattr(ds, "Columns", 0))
-
         count = int(
             getattr(ds, "NumberOfFrames", 1)
         )
@@ -801,7 +786,9 @@ def build_index(path, diagnostic):
         )
 
         if not (
-            0 < rows * cols <= MAX_PIXELS
+            rows > 0
+            and cols > 0
+            and rows * cols <= MAX_PIXELS
             and 1 <= count <= MAX_EXPOSURES
             and samples == 1
             and photo in (
@@ -810,8 +797,8 @@ def build_index(path, diagnostic):
             )
         ):
             raise ValueError(
-                "Не поддерживается структура "
-                "стандартного DICOM."
+                "Структура стандартного DICOM "
+                "не поддерживается."
             )
 
         diagnostic.append(
@@ -858,8 +845,7 @@ def build_index(path, diagnostic):
                 <= MAX_EXPOSURES
             ):
                 raise ValueError(
-                    "Неподдерживаемое количество "
-                    "страниц TIFF."
+                    "Недопустимое число страниц TIFF."
                 )
 
             for i, page in enumerate(tif.pages):
@@ -867,25 +853,24 @@ def build_index(path, diagnostic):
 
                 if (
                     len(shape) != 2
-                    or shape[0] * shape[1] > MAX_PIXELS
+                    or not 0 < shape[0] * shape[1]
+                    <= MAX_PIXELS
+                    or int(page.photometric) not in (0, 1)
                 ):
                     raise ValueError(
-                        "Поддерживается только "
-                        "монохромный TIFF."
+                        "Ожидался монохромный TIFF."
                     )
-
-                photo = (
-                    "MONOCHROME1"
-                    if int(page.photometric) == 0
-                    else "MONOCHROME2"
-                )
 
                 frames.append({
                     "kind": "tiff",
                     "index": i,
                     "width": shape[1],
                     "height": shape[0],
-                    "photo": photo,
+                    "photo": (
+                        "MONOCHROME1"
+                        if int(page.photometric) == 0
+                        else "MONOCHROME2"
+                    ),
                     "bits": int(page.bitspersample),
                     "spacing": None,
                     "detector": None,
@@ -893,6 +878,11 @@ def build_index(path, diagnostic):
                 })
 
         return frames
+
+    if suffix not in FORMATS:
+        raise ValueError(
+            "Неподдерживаемое расширение файла."
+        )
 
     return [{
         "kind": "image",
@@ -909,12 +899,11 @@ def load_frame(path, frame):
     if kind == "dissoft":
         with open(path, "rb") as source:
             source.seek(frame["offset"])
-
             block = source.read(frame["length"])
 
         if len(block) != frame["length"]:
             raise ValueError(
-                "Не удалось прочесть весь массив."
+                "Не прочитан весь массив."
             )
 
         raw = np.frombuffer(
@@ -961,26 +950,46 @@ def load_frame(path, frame):
                 cv2.COLOR_BGR2GRAY,
             )
 
-    if raw.ndim != 2:
-        raise ValueError(
-            "Ожидалось двумерное изображение."
-        )
-
-    if raw.size == 0 or raw.size > MAX_PIXELS:
+    if (
+        raw.ndim != 2
+        or raw.size == 0
+        or raw.size > MAX_PIXELS
+    ):
         raise ValueError(
             "Недопустимый размер изображения."
         )
 
+    if raw.dtype.kind not in "uif":
+        raise ValueError(
+            "Неподдерживаемый тип пикселей."
+        )
+
     if not np.isfinite(raw).all():
         raise ValueError(
-            "Изображение содержит NaN или Infinity."
+            "Обнаружены NaN или Infinity."
         )
+
+    if "height" in frame:
+        expected = (
+            frame["height"],
+            frame["width"],
+        )
+
+        if raw.shape != expected:
+            raise ValueError(
+                "Геометрия массива не совпадает "
+                "с метаданными."
+            )
 
     raw = np.ascontiguousarray(raw)
     raw.setflags(write=False)
 
     return raw
 
+
+# ==========================================================
+# ОБРАБОТКА ИЗОБРАЖЕНИЯ
+# ==========================================================
 
 def robust_limits(array):
     sample = array[::3, ::3]
@@ -1003,22 +1012,16 @@ def robust_limits(array):
 def background_map(image, radius):
     h, w = image.shape
 
-    small_width = max(1, w // 5)
-    small_height = max(1, h // 5)
-
     small = cv2.resize(
         image,
-        (small_width, small_height),
+        (max(1, w // 5), max(1, h // 5)),
         interpolation=cv2.INTER_AREA,
     )
-
-    sigma = max(0.8, radius / 5.0)
 
     small = cv2.GaussianBlur(
         small,
         (0, 0),
-        sigmaX=sigma,
-        sigmaY=sigma,
+        max(0.8, radius / 5.0),
     )
 
     return cv2.resize(
@@ -1028,18 +1031,61 @@ def background_map(image, radius):
     )
 
 
-def process_image(raw, frame, settings, limits):
+def normalize_raw(raw, photo, limits):
     low, high = limits
+
     span = max(1e-12, high - low)
 
     image = raw.astype(np.float32)
-
     image -= low
     image /= span
 
-    if frame["photo"] == "MONOCHROME1":
+    if photo == "MONOCHROME1":
         image = 1.0 - image
 
+    return image
+
+
+def display8(image):
+    return np.ascontiguousarray(
+        np.clip(
+            image * 255.0,
+            0,
+            255,
+        ).astype(np.uint8)
+    )
+
+
+def original_image(raw, frame, limits):
+    return display8(
+        normalize_raw(
+            raw,
+            frame["photo"],
+            limits,
+        )
+    )
+
+
+def limit_detail(detail, strength):
+    if strength <= 0:
+        return detail
+
+    limited = 0.06 * np.tanh(detail / 0.06)
+
+    return (
+        detail * (1.0 - strength)
+        + limited * strength
+    )
+
+
+def process_image(raw, frame, settings, limits):
+    image = normalize_raw(
+        raw,
+        frame["photo"],
+        limits,
+    )
+
+    mode = settings["mode"]
     noise = settings["noise"] / 100.0
 
     if noise > 0:
@@ -1057,7 +1103,10 @@ def process_image(raw, frame, settings, limits):
             0,
         )
 
-    mode = settings["mode"]
+    fine_gain = settings["fine"] / 100.0
+    medium_gain = settings["medium"] / 100.0
+    halo = settings["halo"] / 100.0
+    bg_gain = settings["background"] / 100.0
 
     if mode in (1, 2, 3):
         strength = {
@@ -1069,7 +1118,8 @@ def process_image(raw, frame, settings, limits):
         bg = background_map(image, 45)
 
         image = (
-            image - strength * bg
+            image
+            - strength * bg
             + strength * 0.5
         )
 
@@ -1077,21 +1127,16 @@ def process_image(raw, frame, settings, limits):
         bg = background_map(image, 65)
         medium = background_map(image, 15)
 
-        detail = image - medium
-        broad = medium - bg
-
         image = (
             0.42
-            + detail * 2.3
-            + broad * 1.75
+            + (image - medium) * 2.3
+            + (medium - bg) * 1.75
             + (bg - 0.5) * 0.20
         )
 
     elif mode == 5:
         fine = cv2.GaussianBlur(
-            image,
-            (0, 0),
-            1.5,
+            image, (0, 0), 1.5
         )
 
         middle = background_map(image, 12)
@@ -1105,14 +1150,114 @@ def process_image(raw, frame, settings, limits):
             + (broad - 0.5) * 0.20
         )
 
+    elif mode == 6:
+        bg = background_map(image, 50)
+
+        sample = image[::5, ::5]
+        spread = float(np.std(sample))
+
+        strength = float(
+            np.clip(
+                0.35 + spread * 1.8,
+                0.35,
+                0.90,
+            )
+        )
+
+        image = image - strength * (bg - 0.5)
+
+    elif mode == 7:
+        bg = background_map(image, 60)
+
+        smooth = cv2.GaussianBlur(
+            image, (0, 0), 2.0
+        )
+
+        detail = limit_detail(
+            image - smooth,
+            halo,
+        )
+
+        image = (
+            0.5
+            + (smooth - bg) * 1.5 * medium_gain
+            + detail * 1.6 * fine_gain
+            + (bg - 0.5) * (1.0 - bg_gain)
+        )
+
+    elif mode == 8:
+        fine = cv2.GaussianBlur(
+            image, (0, 0), 1.8
+        )
+
+        middle = background_map(image, 18)
+        broad = background_map(image, 85)
+
+        detail = limit_detail(
+            image - fine,
+            halo,
+        )
+
+        image = (
+            0.50
+            + detail * 1.30 * fine_gain
+            + (fine - middle) * 2.30 * medium_gain
+            + (middle - broad) * 1.60
+            + (broad - 0.5) * (1.0 - bg_gain)
+        )
+
+    elif mode == 9:
+        fine = cv2.GaussianBlur(
+            image, (0, 0), 1.3
+        )
+
+        middle = cv2.GaussianBlur(
+            image, (0, 0), 4.5
+        )
+
+        broad = background_map(image, 35)
+        base = background_map(image, 90)
+
+        detail = limit_detail(
+            image - fine,
+            halo,
+        )
+
+        image = (
+            0.5
+            + detail * 1.55 * fine_gain
+            + (fine - middle) * 2.0 * medium_gain
+            + (middle - broad) * 1.65
+            + (broad - base) * 1.15
+            + (base - 0.5) * (1.0 - bg_gain)
+        )
+
+    elif mode == 10:
+        bg = background_map(image, 65)
+        mid = background_map(image, 11)
+
+        image = (
+            0.5
+            + limit_detail(image - mid, halo)
+            * 1.3 * fine_gain
+            + (mid - bg) * 1.8 * medium_gain
+            + (bg - 0.5) * (1.0 - bg_gain)
+        )
+
+    elif mode == 11:
+        bg = background_map(image, 28)
+
+        image = (
+            image
+            - 0.55 * (bg - 0.5)
+        )
+
     if mode != 0:
         p1, p2 = robust_limits(image)
 
-        scale = max(0.035, p2 - p1)
-
         image = (
             (image - (p1 + p2) / 2.0)
-            / scale
+            / max(0.035, p2 - p1)
             + 0.5
         )
 
@@ -1131,29 +1276,60 @@ def process_image(raw, frame, settings, limits):
         + 0.5
     )
 
-    image = np.clip(image, 0, 1)
+    image = np.clip(image, 0, 1).astype(
+        np.float32, copy=False
+    )
 
     local = settings["local"] / 100.0
 
     if local > 0:
-        temp = np.round(
-            image * 255
-        ).astype(np.uint8)
+        if mode <= 5:
+            # Совместимость с обработкой 1.3
+            temp = np.round(
+                image * 255
+            ).astype(np.uint8)
 
-        clahe = cv2.createCLAHE(
-            clipLimit=2.0,
-            tileGridSize=(12, 8),
-        )
+            clahe = cv2.createCLAHE(
+                clipLimit=2.0,
+                tileGridSize=(12, 8),
+            )
 
-        enhanced = (
-            clahe.apply(temp).astype(np.float32)
-            / 255.0
-        )
+            enhanced = (
+                clahe.apply(temp).astype(np.float32)
+                / 255.0
+            )
+
+        else:
+            # Локальный контраст в float32
+            mean = cv2.blur(image, (41, 41))
+
+            mean_square = cv2.blur(
+                image * image, (41, 41)
+            )
+
+            deviation = np.sqrt(
+                np.maximum(
+                    mean_square - mean * mean,
+                    0.0,
+                )
+            )
+
+            gain = np.clip(
+                0.08 / (deviation + 0.015),
+                1.0,
+                2.5,
+            )
+
+            enhanced = np.clip(
+                mean + (image - mean) * gain,
+                0,
+                1,
+            )
 
         image = cv2.addWeighted(
-            image.astype(np.float32),
+            image,
             1.0 - local,
-            enhanced,
+            enhanced.astype(np.float32),
             local,
             0,
         )
@@ -1162,18 +1338,24 @@ def process_image(raw, frame, settings, limits):
 
     if sharp > 0:
         blur = cv2.GaussianBlur(
-            image,
-            (0, 0),
-            1.35,
+            image, (0, 0), 1.35
         )
 
-        image = cv2.addWeighted(
-            image,
-            1.0 + sharp,
-            blur,
-            -sharp,
-            0,
-        )
+        if mode <= 5:
+            image = cv2.addWeighted(
+                image,
+                1.0 + sharp,
+                blur,
+                -sharp,
+                0,
+            )
+        else:
+            detail = limit_detail(
+                image - blur,
+                halo,
+            )
+
+            image = image + detail * sharp
 
     gamma = 2.0 ** (
         (128 - settings["gamma"]) / 85.0
@@ -1187,19 +1369,73 @@ def process_image(raw, frame, settings, limits):
     if settings["negative"]:
         image = 1.0 - image
 
-    display = np.clip(
-        image * 255.0,
-        0,
-        255,
-    ).astype(np.uint8)
+    return display8(image)
 
-    return np.ascontiguousarray(display)
 
+def make_pixmap(array):
+    data = np.ascontiguousarray(
+        array, dtype=np.uint8
+    )
+
+    h, w = data.shape
+
+    image = QImage(
+        data.data,
+        w,
+        h,
+        data.strides[0],
+        QImage.Format_Grayscale8,
+    ).copy()
+
+    return QPixmap.fromImage(image)
+
+
+def orient_array(array, settings):
+    result = array
+
+    if settings["flip_h"]:
+        result = np.fliplr(result)
+
+    if settings["flip_v"]:
+        result = np.flipud(result)
+
+    rotation = int(settings["rotation"]) % 360
+
+    if rotation:
+        result = np.rot90(
+            result,
+            -(rotation // 90),
+        )
+
+    return np.ascontiguousarray(result)
+
+
+def write_json_atomic(path, value):
+    temp = path.with_suffix(".tmp")
+
+    temp.write_text(
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        ),
+        encoding="utf-8",
+    )
+
+    os.replace(temp, path)
+
+
+# ==========================================================
+# ОКНО ИЗОБРАЖЕНИЯ
+# ==========================================================
 
 class ImageView(QGraphicsView):
     position_changed = Signal(int, int)
     measured = Signal(float, float, float, float)
+    roi_selected = Signal(object)
     zoom_changed = Signal(float)
+    navigation_changed = Signal()
 
     def __init__(self):
         super().__init__()
@@ -1209,11 +1445,13 @@ class ImageView(QGraphicsView):
 
         self.pixmap_item = None
         self.marks = []
-
-        self.measuring = False
+        self.tool = "pan"
         self.first_point = None
+        self.preview = None
 
-        self.setBackgroundBrush(QColor("#030508"))
+        self.setBackgroundBrush(
+            QColor("#030508")
+        )
 
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
@@ -1226,6 +1464,10 @@ class ImageView(QGraphicsView):
             QGraphicsView.AnchorUnderMouse
         )
 
+        self.setResizeAnchor(
+            QGraphicsView.AnchorViewCenter
+        )
+
         self.setRenderHint(
             QPainter.SmoothPixmapTransform,
             False,
@@ -1236,21 +1478,12 @@ class ImageView(QGraphicsView):
         self.pixmap_item = None
         self.marks = []
         self.first_point = None
+        self.preview = None
         self.resetTransform()
 
-    def set_image(self, data, reset=False):
-        data = np.ascontiguousarray(data)
+    def set_image(self, data):
+        pixmap = make_pixmap(data)
         h, w = data.shape
-
-        image = QImage(
-            data.data,
-            w,
-            h,
-            data.strides[0],
-            QImage.Format_Grayscale8,
-        ).copy()
-
-        pixmap = QPixmap.fromImage(image)
 
         if self.pixmap_item is None:
             self.pixmap_item = (
@@ -1263,24 +1496,6 @@ class ImageView(QGraphicsView):
             0, 0, w, h
         )
 
-        if reset:
-            self.fit_image()
-
-    def set_orientation(self, settings):
-        if self.pixmap_item is None:
-            return
-
-        self.resetTransform()
-
-        self.rotate(settings["rotation"])
-
-        self.scale(
-            -1 if settings["flip_h"] else 1,
-            -1 if settings["flip_v"] else 1,
-        )
-
-        self.fit_image()
-
     def current_zoom(self):
         transform = self.transform()
 
@@ -1288,6 +1503,28 @@ class ImageView(QGraphicsView):
             transform.m11(),
             transform.m12(),
         )
+
+    def center_point(self):
+        return self.mapToScene(
+            self.viewport().rect().center()
+        )
+
+    def set_orientation(self, settings):
+        if self.pixmap_item is None:
+            return
+
+        self.resetTransform()
+
+        self.rotate(
+            int(settings["rotation"])
+        )
+
+        self.scale(
+            -1 if settings["flip_h"] else 1,
+            -1 if settings["flip_v"] else 1,
+        )
+
+        self.fit_image()
 
     def fit_image(self):
         if self.pixmap_item is None:
@@ -1302,30 +1539,52 @@ class ImageView(QGraphicsView):
             self.current_zoom()
         )
 
-    def original_size(self):
-        zoom = self.current_zoom()
+        self.navigation_changed.emit()
 
-        if zoom > 0:
-            self.scale(1 / zoom, 1 / zoom)
+    def set_zoom(self, target):
+        if self.pixmap_item is None:
+            return
+
+        current = self.current_zoom()
+
+        if current <= 0:
+            return
+
+        center = self.center_point()
+
+        factor = target / current
+        self.scale(factor, factor)
+        self.centerOn(center)
 
         self.zoom_changed.emit(
             self.current_zoom()
         )
 
-    def set_measure_mode(self, enabled):
-        self.measuring = enabled
+        self.navigation_changed.emit()
+
+    def cancel_tool(self):
         self.first_point = None
 
+        if self.preview is not None:
+            self.graphics_scene.removeItem(
+                self.preview
+            )
+            self.preview = None
+
+    def set_tool(self, tool):
+        self.cancel_tool()
+        self.tool = tool
+
         self.setDragMode(
-            QGraphicsView.NoDrag
-            if enabled
-            else QGraphicsView.ScrollHandDrag
+            QGraphicsView.ScrollHandDrag
+            if tool == "pan"
+            else QGraphicsView.NoDrag
         )
 
         self.viewport().setCursor(
-            Qt.CrossCursor
-            if enabled
-            else Qt.OpenHandCursor
+            Qt.OpenHandCursor
+            if tool == "pan"
+            else Qt.CrossCursor
         )
 
     def wheelEvent(self, event):
@@ -1338,16 +1597,18 @@ class ImageView(QGraphicsView):
             else 1 / 1.2
         )
 
-        zoom = self.current_zoom()
+        zoom = self.current_zoom() * factor
 
-        if not 0.005 <= zoom * factor <= 64:
-            return
+        if 0.005 <= zoom <= 64:
+            self.scale(factor, factor)
 
-        self.scale(factor, factor)
+            self.zoom_changed.emit(
+                self.current_zoom()
+            )
 
-        self.zoom_changed.emit(
-            self.current_zoom()
-        )
+            self.navigation_changed.emit()
+
+        event.accept()
 
     def mouseMoveEvent(self, event):
         point = self.mapToScene(
@@ -1359,97 +1620,183 @@ class ImageView(QGraphicsView):
             math.floor(point.y()),
         )
 
+        if (
+            self.tool == "roi"
+            and self.first_point is not None
+            and self.preview is not None
+        ):
+            rect = QRectF(
+                self.first_point,
+                point,
+            ).normalized()
+
+            self.preview.setRect(
+                rect.intersected(
+                    self.graphics_scene.sceneRect()
+                )
+            )
+
         super().mouseMoveEvent(event)
 
     def mousePressEvent(self, event):
-        if self.measuring:
-            if event.button() == Qt.RightButton:
-                self.first_point = None
+        if self.pixmap_item is None:
+            return
+
+        if event.button() == Qt.RightButton:
+            self.cancel_tool()
+            return
+
+        if (
+            self.tool != "pan"
+            and event.button() == Qt.LeftButton
+        ):
+            point = self.mapToScene(
+                event.position().toPoint()
+            )
+
+            if not self.graphics_scene.sceneRect().contains(
+                point
+            ):
                 return
 
-            if event.button() == Qt.LeftButton:
-                point = self.mapToScene(
-                    event.position().toPoint()
-                )
-
-                if not self.graphics_scene.sceneRect().contains(
-                    point
-                ):
-                    return
-
+            if self.tool == "line":
                 if self.first_point is None:
                     self.first_point = point
-
                 else:
-                    a = self.first_point
+                    first = self.first_point
                     self.first_point = None
 
                     self.measured.emit(
-                        a.x(), a.y(),
-                        point.x(), point.y(),
+                        first.x(),
+                        first.y(),
+                        point.x(),
+                        point.y(),
                     )
 
-                return
+            elif self.tool == "roi":
+                self.cancel_tool()
+                self.first_point = point
+
+                pen = QPen(QColor("#facc15"))
+                pen.setCosmetic(True)
+                pen.setWidth(2)
+
+                self.preview = (
+                    self.graphics_scene.addRect(
+                        QRectF(point, point),
+                        pen,
+                    )
+                )
+
+            return
 
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if (
+            self.tool == "roi"
+            and self.first_point is not None
+            and event.button() == Qt.LeftButton
+        ):
+            point = self.mapToScene(
+                event.position().toPoint()
+            )
+
+            rect = QRectF(
+                self.first_point,
+                point,
+            ).normalized()
+
+            rect = rect.intersected(
+                self.graphics_scene.sceneRect()
+            )
+
+            self.cancel_tool()
+
+            if rect.width() >= 1 and rect.height() >= 1:
+                self.roi_selected.emit([
+                    math.floor(rect.left()),
+                    math.floor(rect.top()),
+                    math.ceil(rect.right()),
+                    math.ceil(rect.bottom()),
+                ])
+
+            return
+
+        super().mouseReleaseEvent(event)
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self.navigation_changed.emit()
 
     def clear_marks(self):
         for item in self.marks:
             self.graphics_scene.removeItem(item)
 
         self.marks = []
-        self.first_point = None
+        self.cancel_tool()
 
     def add_line(self, coords):
         pen = QPen(QColor("#22e7d6"))
         pen.setWidth(2)
         pen.setCosmetic(True)
 
-        item = self.graphics_scene.addLine(
-            *coords,
-            pen,
+        self.marks.append(
+            self.graphics_scene.addLine(
+                *coords, pen
+            )
         )
 
-        self.marks.append(item)
-
-    def add_box(self, x, y, w, h):
-        pen = QPen(QColor("#ff435c"))
+    def add_box(self, x, y, w, h, color="#ff435c"):
+        pen = QPen(QColor(color))
         pen.setWidth(2)
         pen.setCosmetic(True)
 
-        item = self.graphics_scene.addRect(
-            x, y, w, h, pen
+        self.marks.append(
+            self.graphics_scene.addRect(
+                x, y, w, h, pen
+            )
         )
 
-        self.marks.append(item)
 
+# ==========================================================
+# ОСНОВНОЕ ПРИЛОЖЕНИЕ
+# ==========================================================
 
 class DefectVision(QMainWindow):
     def __init__(self):
         super().__init__()
 
         self.setWindowTitle(APP_NAME)
-        self.resize(1550, 900)
-
-        self.raw = None
-        self.limits = None
+        self.resize(1600, 930)
 
         self.path = None
         self.stamp = None
-        self.frame_index = -1
+
+        self.raw = None
+        self.original = None
+        self.display = None
+        self.limits = None
+
         self.frames = []
-
-        self.diagnostic = []
-
+        self.frame_index = -1
         self.record = {}
         self.record_path = None
+        self.diagnostic = []
 
         self.updating = False
-        self.watch_folder = None
+        self.showing_original = False
+        self.syncing = False
+        self.busy = False
 
+        self.watch_folder = None
         self.watch_states = {}
         self.imported = {}
         self.failed = {}
+
+        self.thumb_queue = []
+        self.last_mouse = None
+        self.current_file_row = -1
 
         self.data_dir = Path(
             QStandardPaths.writableLocation(
@@ -1460,6 +1807,11 @@ class DefectVision(QMainWindow):
         self.data_dir.mkdir(
             parents=True,
             exist_ok=True,
+        )
+
+        self.profile_path = (
+            self.data_dir.parent
+            / "user_profile_1_4.json"
         )
 
         self.render_timer = QTimer(self)
@@ -1480,55 +1832,80 @@ class DefectVision(QMainWindow):
             self.check_folder
         )
 
+        self.thumb_timer = QTimer(self)
+        self.thumb_timer.setInterval(100)
+        self.thumb_timer.timeout.connect(
+            self.build_next_thumbnail
+        )
+
         self.build_ui()
         self.setup_shortcuts()
 
+        QApplication.instance().installEventFilter(
+            self
+        )
+
     def button(self, text, action):
         button = QPushButton(text)
-        button.clicked.connect(action)
+        button.clicked.connect(
+            lambda checked=False: action()
+        )
         return button
+
+    def check(self, text, action=None):
+        widget = QCheckBox(text)
+
+        if action is not None:
+            widget.toggled.connect(action)
+
+        return widget
 
     def build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
 
         main = QVBoxLayout(central)
-        main.setContentsMargins(7, 7, 7, 7)
+        main.setContentsMargins(6, 6, 6, 6)
 
-        title = QLabel(APP_NAME)
+        title = QLabel(
+            APP_NAME
+            + "     |     DIGITAL RADIOGRAPHY"
+        )
+
         title.setObjectName("title")
         main.addWidget(title)
 
         toolbar = QHBoxLayout()
 
-        actions = [
+        for text, action in [
             ("Открыть", self.open_files),
             ("Папка", self.open_folder),
             ("Автоимпорт", self.start_watch),
             ("Стоп", self.stop_watch),
-            ("Вписать", self.fit_view),
-            ("1:1", self.actual_size),
-            ("Оригинал", self.reset_processing),
+            ("Вписать", lambda: self.view.fit_image()),
+            ("1:1", lambda: self.view.set_zoom(1)),
+            ("Лента", self.toggle_strip),
+            ("Сравнение", self.toggle_compare),
             ("Анализ", self.analyze),
             ("PDF", self.export_pdf),
             ("Диагностика", self.export_diagnostic),
-        ]
-
-        for text, action in actions:
+        ]:
             toolbar.addWidget(
                 self.button(text, action)
             )
 
         main.addLayout(toolbar)
 
-        splitter = QSplitter(Qt.Horizontal)
-        main.addWidget(splitter, 1)
+        self.splitter = QSplitter(Qt.Horizontal)
+        main.addWidget(self.splitter, 1)
 
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
+        # Левая панель
 
-        left_layout.addWidget(
-            QLabel("АРХИВ СВАРНЫХ СОЕДИНЕНИЙ")
+        self.left = QWidget()
+        left = QVBoxLayout(self.left)
+
+        left.addWidget(
+            QLabel("АРХИВ СТЫКОВ")
         )
 
         self.files = QListWidget()
@@ -1536,22 +1913,17 @@ class DefectVision(QMainWindow):
             self.select_file
         )
 
-        left_layout.addWidget(self.files, 2)
+        left.addWidget(self.files, 2)
 
-        self.frame_label = QLabel(
-            "ЭКСПОЗИЦИИ: 0"
-        )
-
-        left_layout.addWidget(self.frame_label)
+        self.frame_label = QLabel("ЭКСПОЗИЦИИ: 0")
+        left.addWidget(self.frame_label)
 
         self.exposures = QListWidget()
         self.exposures.currentRowChanged.connect(
             self.select_frame
         )
 
-        left_layout.addWidget(
-            self.exposures, 3
-        )
+        left.addWidget(self.exposures, 3)
 
         nav = QHBoxLayout()
 
@@ -1569,33 +1941,50 @@ class DefectVision(QMainWindow):
             )
         )
 
-        left_layout.addLayout(nav)
+        left.addLayout(nav)
 
-        self.reviewed = QCheckBox(
-            "Просмотрено оператором"
+        left.addWidget(
+            self.button(
+                "Следующая непросмотренная",
+                self.next_unreviewed,
+            )
         )
 
-        self.reviewed.toggled.connect(
-            self.review_changed
+        self.reviewed = self.check(
+            "Просмотрено оператором",
+            self.review_changed,
         )
 
-        left_layout.addWidget(self.reviewed)
+        self.recheck = self.check(
+            "Повторная проверка",
+            self.review_changed,
+        )
+
+        self.keep_view = self.check(
+            "Сохранять масштаб и позицию"
+        )
+
+        self.keep_view.setChecked(True)
+
+        left.addWidget(self.reviewed)
+        left.addWidget(self.recheck)
+        left.addWidget(self.keep_view)
 
         self.progress_label = QLabel(
             "Просмотрено: 0 / 0"
         )
 
-        left_layout.addWidget(
-            self.progress_label
-        )
+        left.addWidget(self.progress_label)
 
         self.info = QPlainTextEdit()
         self.info.setReadOnly(True)
-        self.info.setMaximumHeight(210)
+        self.info.setMaximumHeight(220)
 
-        left_layout.addWidget(self.info)
+        left.addWidget(self.info)
 
-        splitter.addWidget(left)
+        self.splitter.addWidget(self.left)
+
+        # Рабочая область
 
         center = QWidget()
         center_layout = QVBoxLayout(center)
@@ -1605,12 +1994,11 @@ class DefectVision(QMainWindow):
             "Откройте цифровой радиографический снимок"
         )
 
-        self.image_title.setObjectName(
-            "imageTitle"
-        )
+        self.image_title.setObjectName("imageTitle")
+        center_layout.addWidget(self.image_title)
 
-        center_layout.addWidget(
-            self.image_title
+        self.image_splitter = QSplitter(
+            Qt.Horizontal
         )
 
         self.view = ImageView()
@@ -1623,11 +2011,88 @@ class DefectVision(QMainWindow):
             self.add_measurement
         )
 
+        self.view.roi_selected.connect(
+            self.set_roi
+        )
+
         self.view.zoom_changed.connect(
             self.update_zoom
         )
 
-        center_layout.addWidget(self.view, 1)
+        self.compare_view = ImageView()
+        self.compare_view.setInteractive(False)
+
+        self.compare_view.viewport().setAttribute(
+            Qt.WA_TransparentForMouseEvents,
+            True,
+        )
+
+        self.compare_view.setDragMode(
+            QGraphicsView.NoDrag
+        )
+
+        self.compare_view.hide()
+
+        self.image_splitter.addWidget(self.view)
+        self.image_splitter.addWidget(
+            self.compare_view
+        )
+
+        self.view.navigation_changed.connect(
+            self.sync_compare
+        )
+
+        center_layout.addWidget(
+            self.image_splitter, 1
+        )
+
+        self.lens = QLabel(self.view.viewport())
+        self.lens.setFixedSize(256, 256)
+
+        self.lens.setAttribute(
+            Qt.WA_TransparentForMouseEvents,
+            True,
+        )
+
+        self.lens.setStyleSheet(
+            "background:#030508;"
+            "border:2px solid #38bdf8;"
+        )
+
+        self.lens.hide()
+
+        self.strip = QListWidget()
+
+        self.strip.setViewMode(
+            QListView.IconMode
+        )
+
+        self.strip.setFlow(
+            QListView.LeftToRight
+        )
+
+        self.strip.setWrapping(False)
+
+        self.strip.setMovement(
+            QListView.Static
+        )
+
+        self.strip.setIconSize(QSize(165, 76))
+        self.strip.setGridSize(QSize(182, 108))
+
+        self.strip.setMaximumHeight(137)
+
+        self.strip.setHorizontalScrollMode(
+            QListView.ScrollPerPixel
+        )
+
+        self.strip.currentRowChanged.connect(
+            self.strip_selected
+        )
+
+        self.strip.hide()
+
+        center_layout.addWidget(self.strip)
 
         orientation = QHBoxLayout()
 
@@ -1645,20 +2110,14 @@ class DefectVision(QMainWindow):
             )
         )
 
-        self.flip_v = QCheckBox(
-            "Отразить ↕"
+        self.flip_v = self.check(
+            "Отразить ↕",
+            self.orientation_changed,
         )
 
-        self.flip_h = QCheckBox(
-            "Отразить ↔"
-        )
-
-        self.flip_v.toggled.connect(
-            self.orientation_changed
-        )
-
-        self.flip_h.toggled.connect(
-            self.orientation_changed
+        self.flip_h = self.check(
+            "Отразить ↔",
+            self.orientation_changed,
         )
 
         orientation.addWidget(self.flip_v)
@@ -1666,20 +2125,59 @@ class DefectVision(QMainWindow):
 
         orientation.addWidget(
             self.button(
-                "Сброс ориентации",
+                "Сброс",
                 self.reset_orientation,
             )
         )
 
         center_layout.addLayout(orientation)
 
+        tools = QHBoxLayout()
+
+        for text, tool in [
+            ("Рука", "pan"),
+            ("Линейка", "line"),
+            ("ROI", "roi"),
+        ]:
+            tools.addWidget(
+                self.button(
+                    text,
+                    lambda t=tool: self.set_tool(t),
+                )
+            )
+
+        self.lens_enabled = self.check(
+            "Лупа",
+            self.lens_changed,
+        )
+
+        tools.addWidget(self.lens_enabled)
+
+        self.lens_zoom = QComboBox()
+        self.lens_zoom.addItems(
+            ["×2", "×4", "×8", "×16"]
+        )
+        self.lens_zoom.setCurrentIndex(1)
+
+        tools.addWidget(self.lens_zoom)
+
+        self.lens_original = self.check(
+            "Исходная"
+        )
+
+        tools.addWidget(self.lens_original)
+
+        center_layout.addLayout(tools)
+
         coordinates = QHBoxLayout()
 
         self.gv_label = QLabel(
-            "X: —    Y: —    GV: —"
+            "X: —   Y: —   GV: —"
         )
 
-        self.zoom_label = QLabel("Масштаб: —")
+        self.zoom_label = QLabel(
+            "Масштаб: —"
+        )
 
         coordinates.addWidget(self.gv_label)
         coordinates.addStretch(1)
@@ -1687,16 +2185,33 @@ class DefectVision(QMainWindow):
 
         center_layout.addLayout(coordinates)
 
-        splitter.addWidget(center)
+        self.splitter.addWidget(center)
 
-        tabs = QTabWidget()
+        # Правая панель
+
+        self.tabs = QTabWidget()
+        self.tabs.setMinimumWidth(280)
 
         process_page = QWidget()
-        process_layout = QVBoxLayout(process_page)
+        process = QVBoxLayout(process_page)
 
-        process_layout.addWidget(
-            QLabel("РЕЖИМ ОБРАБОТКИ")
+        process.addWidget(
+            QLabel("ПРОФИЛИ ОБРАБОТКИ")
         )
+
+        profile_grid = QGridLayout()
+
+        for i, name in enumerate(PROFILES):
+            profile_grid.addWidget(
+                self.button(
+                    name,
+                    lambda n=name: self.set_profile(n),
+                ),
+                i // 2,
+                i % 2,
+            )
+
+        process.addLayout(profile_grid)
 
         self.mode = QComboBox()
         self.mode.addItems(MODES)
@@ -1705,144 +2220,150 @@ class DefectVision(QMainWindow):
             self.processing_changed
         )
 
-        process_layout.addWidget(self.mode)
+        process.addWidget(self.mode)
 
         self.controls = {}
 
-        for key, name, maximum, default in [
-            ("gamma", "Гамма-коррекция", 255, 128),
-            ("shift", "Сдвиг диапазона", 3800, 1900),
-            ("width", "Диапазон", 9000, 4500),
-            ("sharp", "Резкость", 300, 0),
-            ("noise", "Шумоподавление", 100, 0),
-            ("local", "Локальный контраст", 100, 0),
+        for key, name, maximum in [
+            ("gamma", "Гамма-коррекция", 255),
+            ("shift", "Сдвиг диапазона", 3800),
+            ("width", "Диапазон", 9000),
+            ("sharp", "Резкость", 300),
+            ("noise", "Шумоподавление", 100),
+            ("local", "Локальный контраст", 100),
+            ("fine", "Мелкие детали*", 250),
+            ("medium", "Средние детали*", 250),
+            ("halo", "Ограничение ореолов*", 100),
+            ("background", "Выравнивание фона*", 100),
         ]:
-            process_layout.addWidget(
+            process.addWidget(
                 self.make_slider(
-                    key,
-                    name,
-                    maximum,
-                    default,
+                    key, name, maximum
                 )
             )
 
-        self.negative = QCheckBox("Негатив")
-
-        self.negative.toggled.connect(
-            self.processing_changed
+        note = QLabel(
+            "* Дополнительные регулировки "
+            "используются новыми алгоритмами "
+            "в зависимости от режима."
         )
 
-        process_layout.addWidget(self.negative)
+        note.setWordWrap(True)
+        process.addWidget(note)
 
-        process_layout.addWidget(
-            self.button(
-                "Высокая энергия",
-                self.high_energy,
+        self.negative = self.check(
+            "Негатив",
+            self.processing_changed,
+        )
+
+        process.addWidget(self.negative)
+
+        for text, action in [
+            ("Автоокно по ROI", self.auto_roi),
+            ("Сохранить свой профиль", self.save_profile),
+            ("Загрузить свой профиль", self.load_profile),
+            ("Применить ко всем кадрам", self.apply_all),
+        ]:
+            process.addWidget(
+                self.button(text, action)
             )
-        )
 
-        process_layout.addWidget(
-            self.button(
-                "Выравнивание MAX",
-                self.max_equalization,
-            )
-        )
+        process.addStretch(1)
 
-        process_layout.addWidget(
-            self.button(
-                "Выравнивание PRO",
-                self.pro_equalization,
-            )
-        )
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(process_page)
 
-        process_layout.addWidget(
-            self.button(
-                "Сброс обработки",
-                self.reset_processing,
-            )
-        )
+        self.tabs.addTab(scroll, "Обработка")
 
-        process_layout.addWidget(
-            self.button(
-                "Применить ко всем экспозициям",
-                self.apply_all,
-            )
-        )
-
-        process_layout.addStretch(1)
-
-        process_scroll = QScrollArea()
-        process_scroll.setWidgetResizable(True)
-        process_scroll.setWidget(process_page)
-
-        tabs.addTab(
-            process_scroll,
-            "Обработка",
-        )
+        # Измерения
 
         measure_page = QWidget()
-        measure_layout = QVBoxLayout(measure_page)
+        measure = QVBoxLayout(measure_page)
 
-        measure_layout.addWidget(
-            QLabel("ИЗМЕРЕНИЯ")
+        measure.addWidget(
+            QLabel("ОБЛАСТЬ ROI")
         )
 
-        self.ruler = QCheckBox(
-            "Линейка — два щелчка"
+        measure.addWidget(
+            self.button(
+                "Выделить область мышью",
+                lambda: self.set_tool("roi"),
+            )
         )
 
-        self.ruler.toggled.connect(
-            self.view.set_measure_mode
+        self.roi_info = QPlainTextEdit()
+        self.roi_info.setReadOnly(True)
+        self.roi_info.setMaximumHeight(180)
+
+        measure.addWidget(self.roi_info)
+
+        measure.addWidget(
+            self.button(
+                "Автоокно по ROI",
+                self.auto_roi,
+            )
         )
 
-        measure_layout.addWidget(self.ruler)
+        measure.addWidget(
+            self.button(
+                "Очистить ROI и его окно",
+                self.clear_roi,
+            )
+        )
 
-        measure_layout.addWidget(
-            QLabel("Ручной масштаб, мм/px")
+        measure.addWidget(
+            self.button(
+                "Линейка — два щелчка",
+                lambda: self.set_tool("line"),
+            )
+        )
+
+        measure.addWidget(
+            QLabel("Ручной масштаб объекта, мм/px")
         )
 
         self.scale = QDoubleSpinBox()
-
         self.scale.setRange(0, 100)
         self.scale.setDecimals(6)
         self.scale.setSingleStep(0.001)
-        self.scale.setSpecialValueText(
-            "Не задан"
-        )
+        self.scale.setSpecialValueText("Не задан")
 
         self.scale.valueChanged.connect(
             self.scale_changed
         )
 
-        measure_layout.addWidget(self.scale)
+        measure.addWidget(self.scale)
 
         self.detector_label = QLabel(
             "Шаг детектора: —"
         )
 
         self.detector_label.setWordWrap(True)
+        measure.addWidget(self.detector_label)
 
-        measure_layout.addWidget(
-            self.detector_label
+        self.measurements = QPlainTextEdit()
+        self.measurements.setReadOnly(True)
+        self.measurements.setMinimumHeight(95)
+
+        measure.addWidget(self.measurements)
+
+        measure.addWidget(
+            self.button(
+                "Удалить последнее измерение",
+                self.undo_measurement,
+            )
         )
 
-        measure_layout.addWidget(
+        measure.addWidget(
             self.button(
                 "Очистить измерения",
                 self.clear_measurements,
             )
         )
 
-        self.measurements = QPlainTextEdit()
-        self.measurements.setReadOnly(True)
-
-        measure_layout.addWidget(
-            self.measurements,
-            1,
-        )
-
-        measure_layout.addWidget(
-            QLabel("Порог поиска контрастных областей, %")
+        measure.addWidget(
+            QLabel("Порог поиска областей, %")
         )
 
         self.threshold = QDoubleSpinBox()
@@ -1850,26 +2371,32 @@ class DefectVision(QMainWindow):
         self.threshold.setValue(6)
         self.threshold.setSingleStep(0.5)
 
-        measure_layout.addWidget(self.threshold)
+        measure.addWidget(self.threshold)
 
-        measure_layout.addWidget(
+        measure.addWidget(
             self.button(
                 "Найти контрастные области",
                 self.analyze,
             )
         )
 
-        measure_layout.addWidget(
+        measure.addWidget(
             self.button(
                 "Убрать рамки анализа",
                 self.redraw_marks,
             )
         )
 
-        tabs.addTab(
-            measure_page,
+        measure_scroll = QScrollArea()
+        measure_scroll.setWidgetResizable(True)
+        measure_scroll.setWidget(measure_page)
+
+        self.tabs.addTab(
+            measure_scroll,
             "Измерения",
         )
+
+        # Карточка
 
         card_page = QWidget()
         card_layout = QVBoxLayout(card_page)
@@ -1879,20 +2406,10 @@ class DefectVision(QMainWindow):
         )
 
         form = QFormLayout()
-
         self.card_fields = {}
 
-        for key, name in [
-            ("joint", "Стык"),
-            ("line", "Линия"),
-            ("diameter", "Диаметр"),
-            ("thickness", "Толщина"),
-            ("welder", "Клеймо"),
-            ("report", "Заключение"),
-            ("standard", "НД"),
-        ]:
+        for key, name in CARD_FIELDS:
             edit = QLineEdit()
-
             edit.textChanged.connect(
                 self.schedule_save
             )
@@ -1907,6 +2424,7 @@ class DefectVision(QMainWindow):
         )
 
         self.notes = QPlainTextEdit()
+        self.notes.setMinimumHeight(130)
 
         self.notes.textChanged.connect(
             self.schedule_save
@@ -1917,7 +2435,7 @@ class DefectVision(QMainWindow):
         card_layout.addWidget(
             self.button(
                 "Сохранить карточку",
-                self.save_record,
+                self.manual_save,
             )
         )
 
@@ -1928,36 +2446,32 @@ class DefectVision(QMainWindow):
             )
         )
 
-        tabs.addTab(
-            card_page,
-            "Стык",
+        card_scroll = QScrollArea()
+        card_scroll.setWidgetResizable(True)
+        card_scroll.setWidget(card_page)
+
+        self.tabs.addTab(card_scroll, "Стык")
+
+        self.splitter.addWidget(self.tabs)
+        self.splitter.setSizes([270, 1050, 330])
+
+        warning = QLabel(
+            "ЭКСПЕРИМЕНТАЛЬНАЯ ВЕРСИЯ 1.4. "
+            "Сверяйте снимки со штатным ПО. "
+            "Нормативная оценка не выполняется. "
+            "Масштаб объекта требует проверки."
         )
 
-        tabs.setMinimumWidth(285)
+        warning.setObjectName("warning")
+        warning.setWordWrap(True)
 
-        splitter.addWidget(tabs)
-
-        splitter.setSizes([275, 1050, 325])
-
-        self.warning = QLabel(
-            "ЭКСПЕРИМЕНТАЛЬНАЯ ВЕРСИЯ. "
-            "Сверяйте изображения со штатным ПО. "
-            "Автоматическая нормативная оценка "
-            "не выполняется."
-        )
-
-        self.warning.setObjectName("warning")
-        self.warning.setWordWrap(True)
-
-        main.addWidget(self.warning)
+        main.addWidget(warning)
 
         self.statusBar().showMessage(
             "Готово к работе"
         )
 
-    def make_slider(
-        self, key, name, maximum, default
-    ):
+    def make_slider(self, key, name, maximum):
         group = QGroupBox(name)
         layout = QHBoxLayout(group)
 
@@ -1967,10 +2481,10 @@ class DefectVision(QMainWindow):
         slider.setRange(0, maximum)
         spin.setRange(0, maximum)
 
-        slider.setValue(default)
-        spin.setValue(default)
+        slider.setValue(DEFAULT_SETTINGS[key])
+        spin.setValue(DEFAULT_SETTINGS[key])
 
-        spin.setMinimumWidth(72)
+        spin.setMinimumWidth(68)
 
         slider.valueChanged.connect(
             spin.setValue
@@ -1991,32 +2505,120 @@ class DefectVision(QMainWindow):
 
         return group
 
+    # ------------------------------------------------------
+    # Горячие клавиши
+    # ------------------------------------------------------
+
     def setup_shortcuts(self):
         self.shortcuts = []
 
-        for key, action in [
+        actions = [
             ("Ctrl+O", self.open_files),
-            ("Ctrl+S", self.save_record),
-            ("Ctrl+P", self.export_pdf),
+            ("Ctrl+S", self.manual_save),
             ("Ctrl+D", self.export_diagnostic),
-            ("F2", self.reset_processing),
+            ("Ctrl+P", self.export_pdf),
+            ("F2", lambda: self.set_profile("Оригинал")),
             ("F3", self.analyze),
-            ("F4", self.fit_view),
-            ("F5", self.high_energy),
-            ("F6", self.max_equalization),
-            ("F7", self.pro_equalization),
+            ("F4", self.view.fit_image),
+            ("F5", lambda: self.set_profile("Энергия")),
+            ("F6", lambda: self.set_profile("MAX")),
+            ("F7", lambda: self.set_profile("PRO")),
+            ("F8", lambda: self.set_profile("MAX II")),
+            ("F9", lambda: self.set_profile("Малый диаметр")),
+            ("F10", lambda: self.set_profile("Большой диаметр")),
             ("F11", self.toggle_fullscreen),
-            ("PgDown", lambda: self.step_frame(1)),
-            ("PgUp", lambda: self.step_frame(-1)),
-        ]:
+        ]
+
+        for key, action in actions:
             shortcut = QShortcut(
                 QKeySequence(key),
                 self,
             )
 
             shortcut.activated.connect(action)
-
             self.shortcuts.append(shortcut)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (
+            QEvent.ApplicationDeactivate,
+            QEvent.WindowDeactivate,
+        ):
+            if self.showing_original:
+                self.temporary_original(False)
+
+        if event.type() not in (
+            QEvent.KeyPress,
+            QEvent.KeyRelease,
+        ):
+            return super().eventFilter(obj, event)
+
+        if (
+            self.busy
+            or QApplication.activeWindow() is not self
+        ):
+            return super().eventFilter(obj, event)
+
+        key = event.key()
+
+        if (
+            key == Qt.Key_Space
+            and event.type() == QEvent.KeyRelease
+            and self.showing_original
+        ):
+            if not event.isAutoRepeat():
+                self.temporary_original(False)
+
+            return True
+
+        focus = QApplication.focusWidget()
+
+        if isinstance(
+            focus,
+            (
+                QLineEdit,
+                QPlainTextEdit,
+                QAbstractSpinBox,
+                QComboBox,
+                QSlider,
+            ),
+        ):
+            return super().eventFilter(obj, event)
+
+        if event.modifiers() != Qt.NoModifier:
+            return super().eventFilter(obj, event)
+
+        if event.type() != QEvent.KeyPress:
+            return super().eventFilter(obj, event)
+
+        if key == Qt.Key_Space:
+            if not event.isAutoRepeat():
+                self.temporary_original(True)
+
+            return True
+
+        commands = {
+            Qt.Key_1: lambda: self.view.set_zoom(1),
+            Qt.Key_2: lambda: self.view.set_zoom(2),
+            Qt.Key_3: lambda: self.view.set_zoom(3),
+            Qt.Key_L: self.lens_enabled.toggle,
+            Qt.Key_R: lambda: self.set_tool("line"),
+            Qt.Key_A: lambda: self.set_tool("roi"),
+            Qt.Key_N: self.negative.toggle,
+            Qt.Key_Tab: self.toggle_panels,
+            Qt.Key_Left: lambda: self.step_frame(-1),
+            Qt.Key_Right: lambda: self.step_frame(1),
+            Qt.Key_PageDown: lambda: self.step_frame(1),
+            Qt.Key_PageUp: lambda: self.step_frame(-1),
+            Qt.Key_Escape: lambda: self.set_tool("pan"),
+        }
+
+        action = commands.get(key)
+
+        if action is not None:
+            action()
+            return True
+
+        return super().eventFilter(obj, event)
 
     def toggle_fullscreen(self):
         if self.isFullScreen():
@@ -2024,11 +2626,15 @@ class DefectVision(QMainWindow):
         else:
             self.showFullScreen()
 
-    def fit_view(self):
-        self.view.fit_image()
+    def toggle_panels(self):
+        visible = not self.left.isVisible()
 
-    def actual_size(self):
-        self.view.original_size()
+        self.left.setVisible(visible)
+        self.tabs.setVisible(visible)
+
+    # ------------------------------------------------------
+    # Файлы
+    # ------------------------------------------------------
 
     def open_files(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -2044,19 +2650,15 @@ class DefectVision(QMainWindow):
         if not paths:
             return
 
-        first_row = None
+        rows = [
+            self.add_file(path)
+            for path in paths
+        ]
 
-        for path in paths:
-            row = self.add_file(path)
-
-            if first_row is None:
-                first_row = row
-
-        if first_row is not None:
-            if self.files.currentRow() == first_row:
-                self.select_file(first_row)
-            else:
-                self.files.setCurrentRow(first_row)
+        if self.files.currentRow() == rows[0]:
+            self.select_file(rows[0])
+        else:
+            self.files.setCurrentRow(rows[0])
 
     def open_folder(self):
         folder = QFileDialog.getExistingDirectory(
@@ -2069,17 +2671,20 @@ class DefectVision(QMainWindow):
 
         try:
             paths = sorted(
-                p for p in Path(folder).iterdir()
-                if p.is_file()
-                and p.suffix.lower() in FORMATS
+                path
+                for path in Path(folder).iterdir()
+                if path.is_file()
+                and path.suffix.lower() in FORMATS
             )
 
             for path in paths:
                 self.add_file(path)
 
-            if self.files.currentRow() < 0:
-                if self.files.count():
-                    self.files.setCurrentRow(0)
+            if (
+                self.files.currentRow() < 0
+                and self.files.count()
+            ):
+                self.files.setCurrentRow(0)
 
             self.statusBar().showMessage(
                 f"Найдено файлов: {len(paths)}"
@@ -2111,6 +2716,33 @@ class DefectVision(QMainWindow):
 
         return self.files.count() - 1
 
+    def verify_source(self):
+        if (
+            self.path is None
+            or self.stamp is None
+            or file_stamp(self.path) != self.stamp
+        ):
+            raise ValueError(
+                "Исходный файл изменился или недоступен. "
+                "Откройте его заново."
+            )
+
+    def read_checked_frame(self, index):
+        self.verify_source()
+
+        raw = load_frame(
+            self.path,
+            self.frames[index],
+        )
+
+        self.verify_source()
+
+        return raw
+
+    # ------------------------------------------------------
+    # Карточки — совместимость с 1.3
+    # ------------------------------------------------------
+
     def get_record_path(self, path, stamp):
         key = (
             os.path.normcase(str(Path(path).resolve()))
@@ -2133,10 +2765,13 @@ class DefectVision(QMainWindow):
             "lines": [],
             "scale": 0.0,
             "reviewed": False,
+            "recheck": False,
+            "roi": None,
+            "window": None,
         }
 
     def load_record(self):
-        self.record_path = self.get_record_path(
+        path = self.get_record_path(
             self.path, self.stamp
         )
 
@@ -2148,102 +2783,121 @@ class DefectVision(QMainWindow):
             ],
         }
 
-        if self.record_path.exists():
-            try:
-                loaded = json.loads(
-                    self.record_path.read_text(
-                        encoding="utf-8"
-                    )
+        if path.exists():
+            loaded = json.loads(
+                path.read_text(encoding="utf-8")
+            )
+
+            if not (
+                isinstance(loaded, dict)
+                and isinstance(
+                    loaded.get("card"), dict
                 )
-
-                if (
-                    isinstance(loaded, dict)
-                    and isinstance(
-                        loaded.get("card"), dict
-                    )
-                    and isinstance(
-                        loaded.get("frames"), list
-                    )
-                    and len(loaded["frames"])
-                    == len(self.frames)
-                ):
-                    record = loaded
-
-                    for frame in record["frames"]:
-                        settings = dict(
-                            DEFAULT_SETTINGS
-                        )
-
-                        settings.update(
-                            frame.get("settings", {})
-                        )
-
-                        frame["settings"] = settings
-                        frame.setdefault("notes", "")
-                        frame.setdefault("lines", [])
-                        frame.setdefault("scale", 0)
-                        frame.setdefault(
-                            "reviewed", False
-                        )
-
-                else:
-                    raise ValueError(
-                        "Структура карточки не совпадает."
-                    )
-
-            except Exception as error:
+                and isinstance(
+                    loaded.get("frames"), list
+                )
+                and len(loaded["frames"])
+                == len(self.frames)
+            ):
                 raise ValueError(
-                    "Не удалось восстановить карточку. "
-                    "Исходная карточка не перезаписана.\n"
-                    + str(error)
+                    "Структура карточки не совпадает. "
+                    "Она не будет перезаписана."
                 )
+
+            record = loaded
+
+            for entry in record["frames"]:
+                if not isinstance(entry, dict):
+                    raise ValueError(
+                        "Повреждена карточка экспозиции."
+                    )
+
+                for key, value in (
+                    self.new_frame_record().items()
+                ):
+                    entry.setdefault(key, value)
+
+                settings = dict(DEFAULT_SETTINGS)
+                settings.update(entry["settings"])
+
+                if not 0 <= int(
+                    settings["mode"]
+                ) < len(MODES):
+                    raise ValueError(
+                        "Неизвестный режим обработки."
+                    )
+
+                entry["settings"] = settings
+
+            backup = path.with_suffix(".before_1_4.bak")
+
+            if not backup.exists():
+                shutil.copy2(path, backup)
 
         self.record = record
+        self.record_path = path
 
         self.updating = True
 
-        for key, edit in self.card_fields.items():
-            edit.setText(
-                str(record["card"].get(key, ""))
+        try:
+            for key, edit in self.card_fields.items():
+                edit.setText(
+                    str(record["card"].get(key, ""))
+                )
+        finally:
+            self.updating = False
+
+    def current_record(self):
+        if (
+            not self.record
+            or self.frame_index < 0
+            or self.frame_index >= len(
+                self.record["frames"]
             )
-
-        self.updating = False
-
-    def capture_current(self):
-        if not self.record or self.updating:
-            return
-
-        self.record["card"] = {
-            key: edit.text()
-            for key, edit in self.card_fields.items()
-        }
-
-        if not (
-            0 <= self.frame_index
-            < len(self.record["frames"])
         ):
-            return
+            return None
 
-        frame = self.record["frames"][
+        return self.record["frames"][
             self.frame_index
         ]
 
-        frame["notes"] = self.notes.toPlainText()
-        frame["scale"] = self.scale.value()
-        frame["reviewed"] = self.reviewed.isChecked()
+    def capture_current(self):
+        if self.updating or not self.record:
+            return
 
-        settings = frame["settings"]
+        self.record["card"].update({
+            key: edit.text()
+            for key, edit in self.card_fields.items()
+        })
+
+        entry = self.current_record()
+
+        if entry is None:
+            return
+
+        entry["notes"] = self.notes.toPlainText()
+        entry["scale"] = self.scale.value()
+        entry["reviewed"] = self.reviewed.isChecked()
+        entry["recheck"] = self.recheck.isChecked()
+
+        settings = entry["settings"]
 
         for key, slider in self.controls.items():
             settings[key] = slider.value()
 
         settings["mode"] = self.mode.currentIndex()
+
         settings["negative"] = (
             self.negative.isChecked()
         )
 
-        settings["flip_v"] = self.flip_v.isChecked()
-        settings["flip_h"] = self.flip_h.isChecked()
+        settings["flip_v"] = (
+            self.flip_v.isChecked()
+        )
+
+        settings["flip_h"] = (
+            self.flip_h.isChecked()
+        )
 
     def schedule_save(self, *args):
         if not self.updating and self.record:
@@ -2258,89 +2912,127 @@ class DefectVision(QMainWindow):
         try:
             self.capture_current()
 
-            temp = self.record_path.with_suffix(
-                ".tmp"
+            write_json_atomic(
+                self.record_path,
+                self.record,
             )
-
-            temp.write_text(
-                json.dumps(
-                    self.record,
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-
-            os.replace(temp, self.record_path)
 
             return True
 
         except Exception as error:
             self.statusBar().showMessage(
-                "Ошибка сохранения карточки: "
-                + str(error)
+                "Ошибка сохранения: " + str(error)
             )
 
             return False
 
+    def manual_save(self):
+        if self.save_record():
+            self.statusBar().showMessage(
+                "Карточка сохранена."
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "Карточка",
+                "Ошибка сохранения карточки.",
+            )
+
+    # ------------------------------------------------------
+    # Выбор файла и экспозиции
+    # ------------------------------------------------------
+
     def clear_current(self):
         self.render_timer.stop()
         self.save_timer.stop()
+        self.thumb_timer.stop()
+
+        self.thumb_queue = []
 
         self.raw = None
+        self.original = None
+        self.display = None
         self.limits = None
-        self.frames = []
-        self.frame_index = -1
 
+        self.frame_index = -1
+        self.frames = []
         self.record = {}
         self.record_path = None
+        self.showing_original = False
 
         self.updating = True
 
-        self.exposures.clear()
+        try:
+            self.exposures.clear()
+            self.strip.clear()
+            self.info.clear()
+            self.roi_info.clear()
+            self.notes.clear()
+            self.measurements.clear()
 
-        self.info.clear()
-        self.notes.clear()
-        self.measurements.clear()
+            self.reviewed.setChecked(False)
+            self.recheck.setChecked(False)
 
-        self.reviewed.setChecked(False)
-        self.reviewed.setEnabled(False)
+            self.reviewed.setEnabled(False)
+            self.recheck.setEnabled(False)
 
-        self.scale.setValue(0)
+            self.scale.setValue(0)
 
-        for edit in self.card_fields.values():
-            edit.clear()
+            for edit in self.card_fields.values():
+                edit.clear()
 
-        self.view.clear_image()
+            self.view.clear_image()
+            self.compare_view.clear_image()
 
-        self.frame_label.setText("ЭКСПОЗИЦИИ: 0")
-        self.progress_label.setText(
-            "Просмотрено: 0 / 0"
-        )
+            self.lens.hide()
 
-        self.image_title.setText(
-            "Изображение не открыто"
-        )
+            self.frame_label.setText(
+                "ЭКСПОЗИЦИИ: 0"
+            )
 
-        self.detector_label.setText(
-            "Шаг детектора: —"
-        )
+            self.progress_label.setText(
+                "Просмотрено: 0 / 0"
+            )
 
-        self.gv_label.setText("X: —  Y: —  GV: —")
+            self.image_title.setText(
+                "Изображение не открыто"
+            )
 
-        self.updating = False
+            self.gv_label.setText(
+                "X: —   Y: —   GV: —"
+            )
+
+            self.zoom_label.setText(
+                "Масштаб: —"
+            )
+
+            self.detector_label.setText(
+                "Шаг детектора: —"
+            )
+
+        finally:
+            self.updating = False
 
     def select_file(self, row):
-        if row < 0:
+        if row < 0 or self.busy:
             return
 
         if not self.save_record():
+            self.files.blockSignals(True)
+
+            self.files.setCurrentRow(
+                self.current_file_row
+            )
+
+            self.files.blockSignals(False)
+
             QMessageBox.warning(
                 self,
                 "Карточка",
                 "Не удалось сохранить предыдущую "
                 "карточку. Переход отменён.",
             )
+
             return
 
         path = Path(
@@ -2349,6 +3041,7 @@ class DefectVision(QMainWindow):
 
         self.clear_current()
 
+        self.current_file_row = row
         self.path = path
         self.stamp = None
 
@@ -2358,6 +3051,7 @@ class DefectVision(QMainWindow):
             datetime.now().isoformat(
                 timespec="seconds"
             ),
+            f"Имя файла: {path.name}",
             "",
         ]
 
@@ -2368,18 +3062,11 @@ class DefectVision(QMainWindow):
         try:
             self.stamp = file_stamp(path)
 
-            frames = build_index(
-                path,
-                self.diagnostic,
+            self.frames = build_index(
+                path, self.diagnostic
             )
 
-            if file_stamp(path) != self.stamp:
-                raise ValueError(
-                    "Файл изменился во время чтения."
-                )
-
-            self.frames = frames
-
+            self.verify_source()
             self.load_record()
 
             self.updating = True
@@ -2389,6 +3076,10 @@ class DefectVision(QMainWindow):
                     f"Экспозиция №{i + 1:02d}"
                 )
 
+                self.strip.addItem(
+                    f"№{i + 1:02d}"
+                )
+
             self.updating = False
 
             self.frame_label.setText(
@@ -2396,13 +3087,10 @@ class DefectVision(QMainWindow):
             )
 
             self.update_progress()
-
             self.exposures.setCurrentRow(0)
 
-            self.statusBar().showMessage(
-                f"Файл проиндексирован. "
-                f"Экспозиций: {len(self.frames)}"
-            )
+            if self.strip.isVisible():
+                self.queue_thumbnails()
 
         except Exception as error:
             self.diagnostic.append(
@@ -2410,13 +3098,7 @@ class DefectVision(QMainWindow):
                 f"{error}"
             )
 
-            self.record = {}
-            self.record_path = None
-            self.frame_index = -1
-            self.raw = None
-            self.frames = []
-
-            self.view.clear_image()
+            self.clear_current()
 
             self.info.setPlainText(
                 "Ошибка открытия:\n" + str(error)
@@ -2426,8 +3108,7 @@ class DefectVision(QMainWindow):
                 self,
                 "Ошибка открытия",
                 str(error)
-                + "\n\nДля сохранения диагностики "
-                "нажмите Ctrl+D.",
+                + "\n\nДиагностика: Ctrl+D.",
             )
 
         finally:
@@ -2437,6 +3118,7 @@ class DefectVision(QMainWindow):
     def select_frame(self, index):
         if (
             self.updating
+            or self.busy
             or not 0 <= index < len(self.frames)
         ):
             return
@@ -2444,69 +3126,101 @@ class DefectVision(QMainWindow):
         self.capture_current()
         self.render_timer.stop()
 
+        previous_shape = (
+            self.raw.shape
+            if self.raw is not None
+            else None
+        )
+
+        previous_zoom = self.view.current_zoom()
+        previous_center = self.view.center_point()
+
+        self.showing_original = False
         self.raw = None
+        self.original = None
+        self.display = None
         self.frame_index = -1
 
         self.view.clear_image()
+        self.compare_view.clear_image()
+        self.lens.hide()
 
         self.reviewed.setEnabled(False)
+        self.recheck.setEnabled(False)
+
+        self.gv_label.setText(
+            "X: —   Y: —   GV: —"
+        )
 
         try:
-            if file_stamp(self.path) != self.stamp:
-                raise ValueError(
-                    "Исходный файл изменился. "
-                    "Откройте его заново."
-                )
-
-            frame = self.frames[index]
-
-            raw = load_frame(
-                self.path,
-                frame,
-            )
-
-            if file_stamp(self.path) != self.stamp:
-                raise ValueError(
-                    "Файл изменился при чтении."
-                )
+            raw = self.read_checked_frame(index)
 
             self.raw = raw
-            self.limits = robust_limits(raw)
-
             self.frame_index = index
 
-            record = self.record["frames"][index]
+            self.limits = robust_limits(raw)
+
+            self.original = original_image(
+                raw,
+                self.frames[index],
+                self.limits,
+            )
+
+            entry = self.current_record()
 
             self.updating = True
 
             self.restore_settings(
-                record["settings"]
+                entry["settings"]
             )
 
             self.notes.setPlainText(
-                record["notes"]
+                str(entry["notes"])
             )
 
             self.scale.setValue(
-                float(record["scale"])
+                float(entry["scale"])
             )
 
             self.reviewed.setChecked(
-                bool(record["reviewed"])
+                bool(entry["reviewed"])
             )
 
-            self.reviewed.setEnabled(True)
+            self.recheck.setChecked(
+                bool(entry["recheck"])
+            )
+
+            self.strip.setCurrentRow(index)
 
             self.updating = False
 
-            self.render_image()
+            self.render_image(raise_errors=True)
 
             self.view.set_orientation(
-                record["settings"]
+                entry["settings"]
             )
 
+            if (
+                self.keep_view.isChecked()
+                and previous_shape == raw.shape
+                and previous_zoom > 0
+            ):
+                self.view.set_zoom(previous_zoom)
+                self.view.centerOn(previous_center)
+
+            if self.compare_view.isVisible():
+                self.compare_view.set_image(
+                    self.original
+                )
+
+                self.sync_compare()
+
             self.redraw_marks()
+            self.update_roi_info()
             self.update_info()
+
+            self.reviewed.setEnabled(True)
+            self.recheck.setEnabled(True)
 
             self.statusBar().showMessage(
                 f"Экспозиция {index + 1} "
@@ -2517,20 +3231,26 @@ class DefectVision(QMainWindow):
 
         except Exception as error:
             self.raw = None
+            self.original = None
+            self.display = None
             self.frame_index = -1
 
             self.view.clear_image()
+            self.compare_view.clear_image()
 
             self.updating = True
+
             self.notes.clear()
             self.measurements.clear()
+            self.roi_info.clear()
+
             self.reviewed.setChecked(False)
-            self.reviewed.setEnabled(False)
+            self.recheck.setChecked(False)
+
             self.updating = False
 
             self.info.setPlainText(
-                "Ошибка загрузки экспозиции:\n"
-                + str(error)
+                "Ошибка экспозиции:\n" + str(error)
             )
 
             self.image_title.setText(
@@ -2551,10 +3271,48 @@ class DefectVision(QMainWindow):
         finally:
             self.updating = False
 
+    def step_frame(self, step):
+        index = self.exposures.currentRow() + step
+
+        if 0 <= index < len(self.frames):
+            self.exposures.setCurrentRow(index)
+
+    def next_unreviewed(self):
+        if not self.record:
+            return
+
+        self.capture_current()
+
+        total = len(self.frames)
+
+        for step in range(1, total + 1):
+            index = (
+                self.frame_index + step
+            ) % total
+
+            entry = self.record["frames"][index]
+
+            if (
+                not entry["reviewed"]
+                or entry["recheck"]
+            ):
+                self.exposures.setCurrentRow(index)
+                return
+
+        self.statusBar().showMessage(
+            "Все экспозиции отмечены как просмотренные."
+        )
+
+    # ------------------------------------------------------
+    # Профили и обработка
+    # ------------------------------------------------------
+
     def restore_settings(self, settings):
         for key, slider in self.controls.items():
             slider.setValue(
-                int(settings[key])
+                int(settings.get(
+                    key, DEFAULT_SETTINGS[key]
+                ))
             )
 
         self.mode.setCurrentIndex(
@@ -2573,128 +3331,296 @@ class DefectVision(QMainWindow):
             bool(settings["flip_h"])
         )
 
-    def current_frame_record(self):
-        if (
-            self.frame_index < 0
-            or not self.record
-        ):
-            return None
-
-        return self.record["frames"][
-            self.frame_index
-        ]
-
     def processing_changed(self, *args):
         if self.updating or self.raw is None:
             return
 
         self.capture_current()
-
-        self.render_timer.start(110)
+        self.render_timer.start(120)
         self.schedule_save()
 
-    def render_image(self):
+    def render_image(self, raise_errors=False):
         if self.raw is None:
             return
 
-        record = self.current_frame_record()
+        entry = self.current_record()
 
-        if record is None:
+        if entry is None:
             return
 
         try:
-            settings = record["settings"]
+            window = entry.get("window")
+            limits = self.limits
 
-            display = process_image(
+            if window is not None:
+                low, high = map(float, window)
+
+                if not (
+                    math.isfinite(low)
+                    and math.isfinite(high)
+                    and high > low
+                ):
+                    raise ValueError(
+                        "Некорректное окно ROI."
+                    )
+
+                limits = (low, high)
+
+            self.display = process_image(
                 self.raw,
                 self.frames[self.frame_index],
-                settings,
-                self.limits,
+                entry["settings"],
+                limits,
             )
 
-            self.view.set_image(display)
-
-            self.image_title.setText(
-                f"Экспозиция №{self.frame_index + 1:02d}"
-                f" / {len(self.frames)}"
-                f"    [{MODES[settings['mode']]}]"
+            self.view.set_image(
+                self.original
+                if self.showing_original
+                else self.display
             )
+
+            self.update_image_title()
+
+            if self.last_mouse is not None:
+                self.update_lens(*self.last_mouse)
 
         except Exception as error:
-            self.statusBar().showMessage(
-                "Ошибка обработки: " + str(error)
-            )
-
             self.diagnostic.append(
                 "Ошибка обработки: " + str(error)
             )
 
-    def set_profile(self, mode, sharp, noise, local):
-        record = self.current_frame_record()
+            self.display = None
 
-        if record is None:
+            if self.original is not None:
+                self.view.set_image(self.original)
+
+            self.image_title.setText(
+                "ОШИБКА ОБРАБОТКИ — исходное окно"
+            )
+
+            self.statusBar().showMessage(
+                str(error)
+            )
+
+            if raise_errors:
+                raise
+
+    def update_image_title(self):
+        entry = self.current_record()
+
+        if entry is None:
             return
 
-        settings = record["settings"]
+        mode = entry["settings"]["mode"]
+
+        name = (
+            "ОРИГИНАЛ / АВТООКНО"
+            if self.showing_original
+            else MODES[mode]
+        )
+
+        if (
+            entry.get("window") is not None
+            and not self.showing_original
+        ):
+            name += " · ROI"
+
+        if self.compare_view.isVisible():
+            name += " | справа: оригинал"
+
+        self.image_title.setText(
+            f"№{self.frame_index + 1:02d}"
+            f" / {len(self.frames)}"
+            f"    [{name}]"
+        )
+
+    def set_profile(self, name):
+        entry = self.current_record()
+
+        if entry is None:
+            return
+
+        (
+            mode,
+            gamma,
+            shift,
+            width,
+            sharp,
+            noise,
+            local,
+        ) = PROFILES[name]
+
+        settings = entry["settings"]
 
         settings.update({
             "mode": mode,
-            "gamma": 128,
-            "shift": 1900,
-            "width": 4500,
+            "gamma": gamma,
+            "shift": shift,
+            "width": width,
             "sharp": sharp,
             "noise": noise,
             "local": local,
+            "fine": 100,
+            "medium": 100,
+            "halo": 50,
+            "background": 90,
             "negative": False,
         })
 
+        entry["window"] = None
+
+        orientation_change = False
+
+        if name == "Малый диаметр":
+            orientation_change = not settings["flip_v"]
+            settings["flip_v"] = True
+
         self.updating = True
-        self.restore_settings(settings)
-        self.updating = False
 
-        self.processing_changed()
+        try:
+            self.restore_settings(settings)
+        finally:
+            self.updating = False
 
-    def high_energy(self):
-        self.set_profile(4, 20, 10, 10)
+        self.capture_current()
+        self.render_timer.stop()
+        self.render_image()
 
-    def max_equalization(self):
-        self.set_profile(3, 15, 5, 5)
+        if orientation_change:
+            self.view.set_orientation(settings)
 
-    def pro_equalization(self):
-        self.set_profile(5, 15, 10, 12)
+        self.schedule_save()
 
-    def reset_processing(self):
-        self.set_profile(0, 0, 0, 0)
+        self.statusBar().showMessage(
+            "Профиль: " + name
+        )
+
+    def save_profile(self):
+        entry = self.current_record()
+
+        if entry is None:
+            return
+
+        self.capture_current()
+
+        try:
+            write_json_atomic(
+                self.profile_path,
+                entry["settings"],
+            )
+
+            self.statusBar().showMessage(
+                "Пользовательский профиль сохранён."
+            )
+
+        except Exception as error:
+            QMessageBox.warning(
+                self,
+                "Профиль",
+                str(error),
+            )
+
+    def load_profile(self):
+        entry = self.current_record()
+
+        if entry is None:
+            return
+
+        try:
+            settings = dict(DEFAULT_SETTINGS)
+
+            settings.update(
+                json.loads(
+                    self.profile_path.read_text(
+                        encoding="utf-8"
+                    )
+                )
+            )
+
+            if not 0 <= int(
+                settings["mode"]
+            ) < len(MODES):
+                raise ValueError(
+                    "Неизвестный режим профиля."
+                )
+
+            self.updating = True
+
+            entry["settings"] = settings
+            entry["window"] = None
+
+            self.restore_settings(settings)
+
+            self.updating = False
+            self.capture_current()
+
+            self.render_image()
+            self.view.set_orientation(settings)
+            self.schedule_save()
+
+        except Exception as error:
+            QMessageBox.warning(
+                self,
+                "Профиль",
+                str(error),
+            )
+
+        finally:
+            self.updating = False
 
     def apply_all(self):
-        record = self.current_frame_record()
+        entry = self.current_record()
 
-        if record is None:
+        if entry is None:
             return
 
         self.capture_current()
 
         answer = QMessageBox.question(
             self,
-            "Применение настроек",
+            "Настройки",
             "Применить обработку и ориентацию "
             f"ко всем {len(self.frames)} экспозициям?\n\n"
-            "Измерения и примечания сохранятся.",
+            "Индивидуальные окна ROI будут сброшены.\n"
+            "Области, линии и описания сохранятся.",
         )
 
         if answer != QMessageBox.Yes:
             return
 
-        settings = dict(record["settings"])
+        settings = dict(entry["settings"])
 
-        for entry in self.record["frames"]:
-            entry["settings"] = dict(settings)
+        for record in self.record["frames"]:
+            record["settings"] = dict(settings)
+            record["window"] = None
 
-        self.save_record()
+        self.render_image()
 
-        self.statusBar().showMessage(
-            "Настройки применены ко всем экспозициям."
+        if self.strip.isVisible():
+            self.queue_thumbnails()
+
+        self.manual_save()
+
+    def temporary_original(self, enabled):
+        if self.raw is None:
+            return
+
+        self.showing_original = enabled
+
+        data = (
+            self.original
+            if enabled or self.display is None
+            else self.display
         )
+
+        if data is not None:
+            self.view.set_image(data)
+
+        self.update_image_title()
+
+    # ------------------------------------------------------
+    # Ориентация и сравнение
+    # ------------------------------------------------------
 
     def orientation_changed(self, *args):
         if self.updating or self.raw is None:
@@ -2703,31 +3629,34 @@ class DefectVision(QMainWindow):
         self.capture_current()
 
         self.view.set_orientation(
-            self.current_frame_record()["settings"]
+            self.current_record()["settings"]
         )
 
+        self.sync_compare()
+        self.refresh_current_thumbnail()
         self.schedule_save()
 
     def rotate_image(self, angle):
-        record = self.current_frame_record()
+        entry = self.current_record()
 
-        if record is None:
+        if entry is None:
             return
 
-        settings = record["settings"]
+        settings = entry["settings"]
 
         settings["rotation"] = (
             settings["rotation"] + angle
         ) % 360
 
         self.view.set_orientation(settings)
-
+        self.sync_compare()
+        self.refresh_current_thumbnail()
         self.schedule_save()
 
     def reset_orientation(self):
-        record = self.current_frame_record()
+        entry = self.current_record()
 
-        if record is None:
+        if entry is None:
             return
 
         self.updating = True
@@ -2735,120 +3664,195 @@ class DefectVision(QMainWindow):
         self.flip_v.setChecked(False)
         self.flip_h.setChecked(False)
 
-        record["settings"]["rotation"] = 0
+        entry["settings"]["rotation"] = 0
 
         self.updating = False
-
         self.orientation_changed()
 
-    def step_frame(self, step):
-        if not self.frames:
-            return
-
-        index = self.exposures.currentRow() + step
-
-        if 0 <= index < len(self.frames):
-            self.exposures.setCurrentRow(index)
-
-    def review_changed(self, *args):
-        if self.updating or self.raw is None:
-            return
-
-        self.capture_current()
-        self.update_progress()
-        self.schedule_save()
-
-    def update_progress(self):
-        if not self.record:
-            return
-
-        total = len(self.record["frames"])
-        reviewed = 0
-
-        for i, entry in enumerate(
-            self.record["frames"]
-        ):
-            done = bool(entry.get("reviewed"))
-
-            if done:
-                reviewed += 1
-
-            item = self.exposures.item(i)
-
-            if item:
-                item.setText(
-                    ("✓ " if done else "○ ")
-                    + f"Экспозиция №{i + 1:02d}"
-                )
-
-                item.setForeground(
-                    QColor(
-                        "#69e6aa"
-                        if done
-                        else "#dce8f6"
-                    )
-                )
-
-        self.progress_label.setText(
-            f"Просмотрено: {reviewed} / {total}"
-        )
-
-    def update_info(self):
+    def toggle_compare(self):
         if self.raw is None:
             return
 
-        frame = self.frames[self.frame_index]
+        visible = not self.compare_view.isVisible()
 
-        h, w = self.raw.shape
-
-        spacing = frame.get("spacing")
-        detector = frame.get("detector")
-
-        def spacing_text(value):
-            if not value:
-                return "не определён"
-
-            return (
-                f"{value[0]:.6g} × "
-                f"{value[1]:.6g} мм"
+        if visible:
+            self.compare_view.set_image(
+                self.original
             )
 
-        source = {
-            "dissoft": "Дисофт64 / проверочный",
-            "dicom": "Стандартный DICOM",
-            "tiff": "TIFF",
-            "image": "Вспомогательное изображение",
-        }.get(frame["kind"], "")
+        self.compare_view.setVisible(visible)
 
-        text = (
-            f"{source}\n"
-            f"Размер: {w} × {h}\n"
-            f"Тип: {self.raw.dtype}\n"
-            f"{frame['photo']}\n"
-            f"GV MIN: {self.raw.min():.3f}\n"
-            f"GV MAX: {self.raw.max():.3f}\n"
-            f"GV MEAN: {self.raw.mean():.3f}\n"
-            f"Pixel spacing:\n"
-            f"{spacing_text(spacing)}\n"
-            f"Детектор:\n"
-            f"{spacing_text(detector)}"
-        )
-
-        if frame.get("ratio"):
-            text += (
-                "\nКоэффициент сжатия: "
-                + str(frame["ratio"])
-                + "\nТребуется проверка истории."
+        if visible:
+            self.image_splitter.setSizes(
+                [500, 500]
             )
 
-        self.info.setPlainText(text)
+        self.update_image_title()
 
-        self.detector_label.setText(
-            "Шаг детектора: "
-            + spacing_text(detector)
-            + "\nМасштаб объекта отдельно "
-            "не подтверждён."
+        QTimer.singleShot(
+            0, self.sync_compare
         )
+
+    def sync_compare(self):
+        if (
+            self.syncing
+            or self.raw is None
+            or not self.compare_view.isVisible()
+            or self.compare_view.pixmap_item is None
+        ):
+            return
+
+        self.syncing = True
+
+        try:
+            self.compare_view.setTransform(
+                self.view.transform()
+            )
+
+            self.compare_view.centerOn(
+                self.view.center_point()
+            )
+
+        finally:
+            self.syncing = False
+
+    def update_zoom(self, zoom):
+        self.zoom_label.setText(
+            f"Масштаб: {zoom * 100:.1f}%"
+        )
+
+    # ------------------------------------------------------
+    # Лента миниатюр
+    # ------------------------------------------------------
+
+    def toggle_strip(self):
+        visible = not self.strip.isVisible()
+        self.strip.setVisible(visible)
+
+        if visible:
+            self.queue_thumbnails()
+        else:
+            self.thumb_timer.stop()
+
+    def queue_thumbnails(self):
+        self.thumb_queue = list(
+            range(len(self.frames))
+        )
+
+        if self.thumb_queue:
+            self.thumb_timer.start()
+
+    def refresh_current_thumbnail(self):
+        if (
+            self.strip.isVisible()
+            and self.frame_index >= 0
+        ):
+            if self.frame_index not in self.thumb_queue:
+                self.thumb_queue.insert(
+                    0, self.frame_index
+                )
+
+            self.thumb_timer.start()
+
+    def build_next_thumbnail(self):
+        if self.busy:
+            return
+
+        if not self.thumb_queue:
+            self.thumb_timer.stop()
+            return
+
+        index = self.thumb_queue.pop(0)
+
+        if not 0 <= index < len(self.frames):
+            return
+
+        try:
+            raw = (
+                self.raw
+                if index == self.frame_index
+                and self.raw is not None
+                else self.read_checked_frame(index)
+            )
+
+            h, w = raw.shape
+
+            factor = min(
+                165 / w,
+                76 / h,
+                1.0,
+            )
+
+            small = cv2.resize(
+                raw.astype(np.float32),
+                (
+                    max(1, round(w * factor)),
+                    max(1, round(h * factor)),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+
+            preview = original_image(
+                small,
+                self.frames[index],
+                robust_limits(raw),
+            )
+
+            settings = self.record[
+                "frames"
+            ][index]["settings"]
+
+            preview = orient_array(
+                preview,
+                settings,
+            )
+
+            pixmap = make_pixmap(preview).scaled(
+                165,
+                76,
+                Qt.KeepAspectRatio,
+                Qt.SmoothTransformation,
+            )
+
+            item = self.strip.item(index)
+
+            if item is not None:
+                item.setIcon(QIcon(pixmap))
+
+                item.setToolTip(
+                    "Обзорная миниатюра исходного окна. "
+                    "Не предназначена для измерений."
+                )
+
+        except Exception as error:
+            item = self.strip.item(index)
+
+            if item is not None:
+                item.setText(
+                    f"№{index + 1:02d} — ошибка"
+                )
+
+                item.setToolTip(str(error))
+
+            self.diagnostic.append(
+                f"Ошибка миниатюры №{index + 1}: "
+                f"{error}"
+            )
+
+    def strip_selected(self, index):
+        if (
+            not self.updating
+            and 0 <= index < len(self.frames)
+        ):
+            self.exposures.setCurrentRow(index)
+
+    # ------------------------------------------------------
+    # Лупа и значения GV
+    # ------------------------------------------------------
+
+    def lens_changed(self, enabled):
+        if not enabled:
+            self.lens.hide()
 
     def update_gv(self, x, y):
         if self.raw is None:
@@ -2861,28 +3865,305 @@ class DefectVision(QMainWindow):
 
             self.gv_label.setText(
                 f"X: {x}    Y: {y}    "
-                f"GV исходный: {float(value):.3f}"
+                f"GV: {float(value):.3f}"
             )
+
+            self.last_mouse = (x, y)
+            self.update_lens(x, y)
 
         else:
             self.gv_label.setText(
-                "X: —    Y: —    GV: —"
+                "X: —   Y: —   GV: —"
             )
 
-    def update_zoom(self, zoom):
-        self.zoom_label.setText(
-            f"Масштаб: {zoom * 100:.1f}%"
-        )
+            self.lens.hide()
 
-    def add_measurement(self, x1, y1, x2, y2):
-        record = self.current_frame_record()
-
-        if record is None:
+    def update_lens(self, x, y):
+        if (
+            not self.lens_enabled.isChecked()
+            or self.raw is None
+        ):
+            self.lens.hide()
             return
 
-        coords = [x1, y1, x2, y2]
+        source = (
+            self.original
+            if self.lens_original.isChecked()
+            or self.showing_original
+            else self.display
+        )
 
-        record["lines"].append(coords)
+        if source is None:
+            self.lens.hide()
+            return
+
+        h, w = source.shape
+
+        if not (
+            0 <= x < w
+            and 0 <= y < h
+        ):
+            self.lens.hide()
+            return
+
+        factor = [2, 4, 8, 16][
+            self.lens_zoom.currentIndex()
+        ]
+
+        side = 256 // factor
+        half = side // 2
+
+        crop = np.zeros(
+            (side, side),
+            dtype=np.uint8,
+        )
+
+        x0 = max(0, x - half)
+        y0 = max(0, y - half)
+        x1 = min(w, x - half + side)
+        y1 = min(h, y - half + side)
+
+        dx = x0 - (x - half)
+        dy = y0 - (y - half)
+
+        crop[
+            dy:dy + y1 - y0,
+            dx:dx + x1 - x0,
+        ] = source[y0:y1, x0:x1]
+
+        crop = orient_array(
+            crop,
+            self.current_record()["settings"],
+        )
+
+        enlarged = cv2.resize(
+            crop,
+            (256, 256),
+            interpolation=cv2.INTER_NEAREST,
+        )
+
+        pixmap = make_pixmap(enlarged)
+
+        painter = QPainter(pixmap)
+
+        painter.setPen(
+            QPen(QColor("#38bdf8"), 1)
+        )
+
+        painter.drawLine(110, 128, 122, 128)
+        painter.drawLine(134, 128, 146, 128)
+        painter.drawLine(128, 110, 128, 122)
+        painter.drawLine(128, 134, 128, 146)
+
+        painter.end()
+
+        self.lens.setPixmap(pixmap)
+
+        viewport = self.view.viewport()
+
+        cursor = self.view.mapFromScene(
+            QPointF(x, y)
+        )
+
+        left = (
+            10
+            if cursor.x() > viewport.width() / 2
+            else max(0, viewport.width() - 266)
+        )
+
+        self.lens.move(left, 10)
+        self.lens.show()
+        self.lens.raise_()
+
+    # ------------------------------------------------------
+    # ROI
+    # ------------------------------------------------------
+
+    def set_tool(self, tool):
+        self.view.set_tool(tool)
+
+        if tool == "roi":
+            self.tabs.setCurrentIndex(1)
+
+            message = (
+                "ROI: зажмите левую кнопку мыши "
+                "и выделите прямоугольник."
+            )
+
+        elif tool == "line":
+            self.tabs.setCurrentIndex(1)
+
+            message = (
+                "Линейка: укажите две точки. "
+                "Правая кнопка — отмена."
+            )
+
+        else:
+            message = "Перемещение изображения."
+
+        self.view.setFocus()
+
+        self.statusBar().showMessage(message)
+
+    def set_roi(self, coords):
+        entry = self.current_record()
+
+        if entry is None:
+            return
+
+        h, w = self.raw.shape
+
+        x0, y0, x1, y1 = map(int, coords)
+
+        x0 = max(0, min(w, x0))
+        x1 = max(0, min(w, x1))
+        y0 = max(0, min(h, y0))
+        y1 = max(0, min(h, y1))
+
+        if x1 <= x0 or y1 <= y0:
+            return
+
+        entry["roi"] = [x0, y0, x1, y1]
+
+        if entry.get("window") is not None:
+            entry["window"] = None
+            self.render_image()
+
+        self.update_roi_info()
+        self.redraw_marks()
+        self.schedule_save()
+
+    def roi_array(self):
+        entry = self.current_record()
+
+        if (
+            entry is None
+            or self.raw is None
+            or not entry.get("roi")
+        ):
+            return None
+
+        x0, y0, x1, y1 = map(
+            int, entry["roi"]
+        )
+
+        h, w = self.raw.shape
+
+        if not (
+            0 <= x0 < x1 <= w
+            and 0 <= y0 < y1 <= h
+        ):
+            return None
+
+        return self.raw[y0:y1, x0:x1]
+
+    def update_roi_info(self):
+        region = self.roi_array()
+
+        if region is None:
+            self.roi_info.setPlainText(
+                "Область не выделена."
+            )
+            return
+
+        h, w = region.shape
+
+        self.roi_info.setPlainText(
+            f"Ширина: {w} px\n"
+            f"Высота: {h} px\n"
+            f"Пикселей: {region.size}\n"
+            f"GV MIN: {float(region.min()):.3f}\n"
+            f"GV MAX: {float(region.max()):.3f}\n"
+            f"GV MEAN: "
+            f"{region.mean(dtype=np.float64):.3f}\n"
+            f"GV STD: "
+            f"{region.std(dtype=np.float64):.3f}\n"
+            "Статистика по исходным GV."
+        )
+
+    def auto_roi(self):
+        region = self.roi_array()
+        entry = self.current_record()
+
+        if region is None or entry is None:
+            self.set_tool("roi")
+
+            QMessageBox.information(
+                self,
+                "ROI",
+                "Сначала выделите мышью "
+                "область сварного шва.",
+            )
+
+            return
+
+        if region.size < 16:
+            QMessageBox.information(
+                self,
+                "ROI",
+                "Выберите область не менее 16 пикселей.",
+            )
+            return
+
+        low, high = np.percentile(
+            region, [0.5, 99.5]
+        )
+
+        if high <= low:
+            QMessageBox.warning(
+                self,
+                "ROI",
+                "В области недостаточно контраста.",
+            )
+            return
+
+        self.set_profile("Оригинал")
+
+        entry["window"] = [
+            float(low),
+            float(high),
+        ]
+
+        self.render_image()
+        self.schedule_save()
+
+        self.statusBar().showMessage(
+            f"Окно по ROI: "
+            f"{low:.2f} … {high:.2f} GV"
+        )
+
+    def clear_roi(self):
+        entry = self.current_record()
+
+        if entry is None:
+            return
+
+        entry["roi"] = None
+        entry["window"] = None
+
+        self.roi_info.clear()
+        self.redraw_marks()
+        self.render_image()
+        self.schedule_save()
+
+    # ------------------------------------------------------
+    # Линейка
+    # ------------------------------------------------------
+
+    def add_measurement(self, x1, y1, x2, y2):
+        entry = self.current_record()
+
+        if entry is None:
+            return
+
+        if math.hypot(
+            x2 - x1, y2 - y1
+        ) < 0.001:
+            return
+
+        entry["lines"].append(
+            [x1, y1, x2, y2]
+        )
 
         self.redraw_marks()
         self.schedule_save()
@@ -2890,13 +4171,15 @@ class DefectVision(QMainWindow):
     def measurement_text(self, line, scale):
         x1, y1, x2, y2 = line
 
-        px = math.hypot(x2 - x1, y2 - y1)
+        distance = math.hypot(
+            x2 - x1, y2 - y1
+        )
 
-        result = f"{px:.2f} px"
+        result = f"{distance:.2f} px"
 
         if scale > 0:
             result += (
-                f" = {px * scale:.3f} мм "
+                f" = {distance * scale:.3f} мм "
                 "(ручной масштаб)"
             )
 
@@ -2905,17 +4188,17 @@ class DefectVision(QMainWindow):
     def redraw_marks(self):
         self.view.clear_marks()
 
-        record = self.current_frame_record()
+        entry = self.current_record()
 
-        if record is None:
+        if entry is None:
             return
 
-        texts = []
+        lines = []
 
-        for i, line in enumerate(record["lines"]):
+        for i, line in enumerate(entry["lines"]):
             self.view.add_line(line)
 
-            texts.append(
+            lines.append(
                 f"{i + 1}. "
                 + self.measurement_text(
                     line,
@@ -2924,8 +4207,18 @@ class DefectVision(QMainWindow):
             )
 
         self.measurements.setPlainText(
-            "\n".join(texts)
+            "\n".join(lines)
         )
+
+        if self.roi_array() is not None:
+            x0, y0, x1, y1 = entry["roi"]
+
+            self.view.add_box(
+                x0, y0,
+                x1 - x0,
+                y1 - y0,
+                "#facc15",
+            )
 
     def scale_changed(self, *args):
         if self.updating:
@@ -2935,16 +4228,28 @@ class DefectVision(QMainWindow):
         self.redraw_marks()
         self.schedule_save()
 
-    def clear_measurements(self):
-        record = self.current_frame_record()
+    def undo_measurement(self):
+        entry = self.current_record()
 
-        if record is None:
+        if entry and entry["lines"]:
+            entry["lines"].pop()
+
+            self.redraw_marks()
+            self.schedule_save()
+
+    def clear_measurements(self):
+        entry = self.current_record()
+
+        if entry is None:
             return
 
-        record["lines"] = []
-
+        entry["lines"] = []
         self.redraw_marks()
         self.schedule_save()
+
+    # ------------------------------------------------------
+    # Контрастные области
+    # ------------------------------------------------------
 
     def analyze(self):
         if self.raw is None:
@@ -2959,10 +4264,9 @@ class DefectVision(QMainWindow):
         try:
             image = self.raw.astype(np.float32)
 
-            low = float(image.min())
-            high = float(image.max())
-
-            span = high - low
+            span = float(
+                image.max() - image.min()
+            )
 
             if span <= 0:
                 raise ValueError(
@@ -2970,13 +4274,11 @@ class DefectVision(QMainWindow):
                 )
 
             background = cv2.blur(
-                image,
-                (51, 51),
+                image, (51, 51)
             )
 
             difference = cv2.absdiff(
-                image,
-                background,
+                image, background
             )
 
             threshold = (
@@ -3020,17 +4322,149 @@ class DefectVision(QMainWindow):
         except Exception as error:
             QMessageBox.warning(
                 self,
-                "Ошибка анализа",
+                "Анализ",
                 str(error),
             )
 
         finally:
             QApplication.restoreOverrideCursor()
 
+    # ------------------------------------------------------
+    # Статусы и информация
+    # ------------------------------------------------------
+
+    def review_changed(self, *args):
+        if self.updating or self.raw is None:
+            return
+
+        self.capture_current()
+        self.update_progress()
+        self.schedule_save()
+
+    def update_progress(self):
+        if not self.record:
+            return
+
+        total = len(self.record["frames"])
+
+        reviewed = 0
+        recheck = 0
+
+        for i, entry in enumerate(
+            self.record["frames"]
+        ):
+            done = bool(entry.get("reviewed"))
+            repeat = bool(entry.get("recheck"))
+
+            if repeat:
+                recheck += 1
+                symbol = "!"
+                color = "#facc15"
+
+            elif done:
+                reviewed += 1
+                symbol = "✓"
+                color = "#69e6aa"
+
+            else:
+                symbol = "○"
+                color = "#dce8f6"
+
+            item = self.exposures.item(i)
+
+            if item:
+                item.setText(
+                    f"{symbol} Экспозиция №{i + 1:02d}"
+                )
+
+                item.setForeground(QColor(color))
+
+            thumb = self.strip.item(i)
+
+            if thumb:
+                thumb.setText(
+                    f"{symbol} №{i + 1:02d}"
+                )
+
+                thumb.setForeground(QColor(color))
+
+        percent = (
+            round(reviewed * 100 / total)
+            if total
+            else 0
+        )
+
+        self.progress_label.setText(
+            f"Просмотрено: {reviewed} / {total}"
+            f" ({percent}%)\n"
+            f"На повторную проверку: {recheck}"
+        )
+
+    def update_info(self):
+        if self.raw is None:
+            return
+
+        frame = self.frames[self.frame_index]
+
+        h, w = self.raw.shape
+
+        def spacing_text(value):
+            if not value:
+                return "не определён"
+
+            return (
+                f"{value[0]:.6g} × "
+                f"{value[1]:.6g} мм"
+            )
+
+        source = {
+            "dissoft": "Дисофт64 / проверочный",
+            "dicom": "Стандартный DICOM",
+            "tiff": "TIFF",
+            "image": "Вспомогательное изображение",
+        }.get(frame["kind"], "")
+
+        detector = frame.get("detector")
+
+        text = (
+            f"{source}\n"
+            f"Размер: {w} × {h}\n"
+            f"Тип: {self.raw.dtype}\n"
+            f"{frame['photo']}\n"
+            f"GV MIN: {self.raw.min():.3f}\n"
+            f"GV MAX: {self.raw.max():.3f}\n"
+            f"GV MEAN: "
+            f"{self.raw.mean(dtype=np.float64):.3f}\n"
+            f"Pixel Spacing:\n"
+            f"{spacing_text(frame.get('spacing'))}\n"
+            f"Детектор:\n"
+            f"{spacing_text(detector)}"
+        )
+
+        if frame.get("ratio"):
+            text += (
+                "\nТег сжатия: "
+                + str(frame["ratio"])
+                + "\nИстория требует проверки."
+            )
+
+        self.info.setPlainText(text)
+
+        self.detector_label.setText(
+            "Шаг детектора: "
+            + spacing_text(detector)
+            + "\nМасштаб объекта "
+            "не подтверждён."
+        )
+
+    # ------------------------------------------------------
+    # Автоимпорт
+    # ------------------------------------------------------
+
     def start_watch(self):
         folder = QFileDialog.getExistingDirectory(
             self,
-            "Выберите папку экспорта Дисофт64",
+            "Папка экспорта Дисофт64",
         )
 
         if not folder:
@@ -3043,7 +4477,6 @@ class DefectVision(QMainWindow):
         self.failed.clear()
 
         self.watch_timer.start()
-
         self.check_folder()
 
         self.statusBar().showMessage(
@@ -3059,7 +4492,7 @@ class DefectVision(QMainWindow):
         )
 
     def check_folder(self):
-        if not self.watch_folder:
+        if self.busy or not self.watch_folder:
             return
 
         try:
@@ -3077,8 +4510,7 @@ class DefectVision(QMainWindow):
             try:
                 if (
                     not path.is_file()
-                    or path.suffix.lower()
-                    not in FORMATS
+                    or path.suffix.lower() not in FORMATS
                 ):
                     continue
 
@@ -3093,26 +4525,17 @@ class DefectVision(QMainWindow):
                 if self.failed.get(path) == stamp:
                     continue
 
-                previous = self.watch_states.get(
-                    path
-                )
-
+                previous = self.watch_states.get(path)
                 self.watch_states[path] = stamp
 
                 if previous != stamp:
                     continue
 
-                diagnostic = []
-
                 try:
-                    frames = build_index(
-                        path,
-                        diagnostic,
-                    )
+                    frames = build_index(path, [])
 
                     test = load_frame(
-                        path,
-                        frames[0],
+                        path, frames[0]
                     )
 
                     del test
@@ -3121,17 +4544,25 @@ class DefectVision(QMainWindow):
                         continue
 
                     self.imported[path] = stamp
-
                     row = self.add_file(path)
 
                     if self.files.currentRow() < 0:
                         self.files.setCurrentRow(row)
 
-                    self.statusBar().showMessage(
-                        f"Импортирован файл: "
-                        f"{path.name}, "
-                        f"экспозиций: {len(frames)}"
-                    )
+                    if (
+                        self.path is not None
+                        and path.resolve() == self.path.resolve()
+                        and self.stamp != stamp
+                    ):
+                        self.statusBar().showMessage(
+                            "Открытый файл изменён. "
+                            "Откройте его заново."
+                        )
+                    else:
+                        self.statusBar().showMessage(
+                            f"Импорт: {path.name}, "
+                            f"экспозиций: {len(frames)}"
+                        )
 
                 except Exception:
                     if file_stamp(path) == stamp:
@@ -3141,35 +4572,20 @@ class DefectVision(QMainWindow):
             except OSError:
                 continue
 
+    # ------------------------------------------------------
+    # Диагностика всех экспозиций
+    # ------------------------------------------------------
+
     def export_diagnostic(self):
-        lines = list(self.diagnostic)
-
-        if not lines:
-            lines = [
-                APP_NAME,
-                "Нет результатов открытия файла.",
-            ]
-
-        if self.raw is not None:
-            lines.extend([
-                "",
-                "ТЕКУЩАЯ ЭКСПОЗИЦИЯ",
-                f"Номер: {self.frame_index + 1}",
-                f"Размер: {self.raw.shape}",
-                f"Тип: {self.raw.dtype}",
-                f"GV MIN: {self.raw.min()}",
-                f"GV MAX: {self.raw.max()}",
-                f"GV MEAN: {self.raw.mean():.5f}",
-                f"Количество экспозиций: "
-                f"{len(self.frames)}",
-            ])
+        if self.busy:
+            return
 
         target, _ = QFileDialog.getSaveFileName(
             self,
             "Сохранить диагностику",
             str(
                 Path.home()
-                / "DefectVision_Diagnostic_1_3.txt"
+                / "DefectVision_Diagnostic_1_4.txt"
             ),
             "Текстовый файл (*.txt)",
         )
@@ -3180,15 +4596,205 @@ class DefectVision(QMainWindow):
         if not target.lower().endswith(".txt"):
             target += ".txt"
 
+        lines = list(self.diagnostic)
+
+        if not lines:
+            lines = [
+                APP_NAME,
+                "Нет результатов открытия файла.",
+            ]
+
+        progress = None
+        self.busy = True
+
         try:
-            if (
-                self.path
-                and Path(target).resolve()
-                == self.path.resolve()
-            ):
-                raise ValueError(
-                    "Нельзя перезаписать снимок."
+            if self.path is not None:
+                if Path(target).resolve() == self.path.resolve():
+                    raise ValueError(
+                        "Нельзя перезаписать снимок."
+                    )
+
+            if self.frames and self.path is not None:
+                self.verify_source()
+
+                progress = QProgressDialog(
+                    "Проверка исходного файла...",
+                    "Отмена",
+                    0,
+                    len(self.frames) + 1,
+                    self,
                 )
+
+                progress.setWindowTitle(
+                    "Диагностика DICONDE"
+                )
+
+                progress.setWindowModality(
+                    Qt.ApplicationModal
+                )
+
+                progress.setMinimumDuration(0)
+                progress.setValue(0)
+
+                digest = hashlib.sha256()
+
+                with open(self.path, "rb") as source:
+                    while True:
+                        block = source.read(
+                            4 * 1024 * 1024
+                        )
+
+                        if not block:
+                            break
+
+                        digest.update(block)
+
+                        QApplication.processEvents()
+
+                        if progress.wasCanceled():
+                            return
+
+                self.verify_source()
+
+                lines.extend([
+                    "",
+                    "КОНТРОЛЬ ЦЕЛОСТНОСТИ",
+                    f"SHA-256 файла: {digest.hexdigest()}",
+                    f"Размер: {self.stamp[0]} байт",
+                    f"Экспозиций: {len(self.frames)}",
+                    "",
+                    "СТАТИСТИКА ВСЕХ ЭКСПОЗИЦИЙ",
+                ])
+
+                progress.setValue(1)
+
+                successful = 0
+
+                for index, frame in enumerate(
+                    self.frames
+                ):
+                    progress.setLabelText(
+                        f"Проверка экспозиции "
+                        f"{index + 1} из {len(self.frames)}"
+                    )
+
+                    QApplication.processEvents()
+
+                    if progress.wasCanceled():
+                        return
+
+                    try:
+                        raw = self.read_checked_frame(
+                            index
+                        )
+
+                        raw_hash = hashlib.sha256(
+                            raw.tobytes(order="C")
+                        ).hexdigest()
+
+                        lines.extend([
+                            "",
+                            "=" * 46,
+                            f"ЭКСПОЗИЦИЯ №{index + 1:02d}",
+                            f"Размер: {raw.shape}",
+                            f"Тип: {raw.dtype}",
+                            f"Фотометрия: {frame['photo']}",
+                            f"GV MIN: {raw.min()}",
+                            f"GV MAX: {raw.max()}",
+                            f"GV MEAN: "
+                            f"{raw.mean(dtype=np.float64):.6f}",
+                            f"GV STD: "
+                            f"{raw.std(dtype=np.float64):.6f}",
+                            f"SHA-256 массива: {raw_hash}",
+                        ])
+
+                        if frame["kind"] == "dissoft":
+                            with open(
+                                self.path, "rb"
+                            ) as source:
+                                source.seek(
+                                    frame["offset"]
+                                )
+
+                                block = source.read(
+                                    frame["length"]
+                                )
+
+                            block_hash = hashlib.sha256(
+                                block
+                            ).hexdigest()
+
+                            if (
+                                len(block) != frame["length"]
+                                or block != raw.tobytes(
+                                    order="C"
+                                )
+                            ):
+                                raise ValueError(
+                                    "Байты массива не совпадают "
+                                    "с Pixel Data."
+                                )
+
+                            lines.extend([
+                                f"SHA-256 Pixel Data: "
+                                f"{block_hash}",
+                                "Побайтовая проверка: "
+                                "СОВПАДАЕТ",
+                            ])
+
+                        if (
+                            index == self.frame_index
+                            and self.raw is not None
+                        ):
+                            same = (
+                                raw.dtype == self.raw.dtype
+                                and np.array_equal(
+                                    raw, self.raw
+                                )
+                            )
+
+                            lines.append(
+                                "Повторное чтение текущего "
+                                "массива: "
+                                + (
+                                    "СОВПАДАЕТ"
+                                    if same
+                                    else "РАСХОЖДЕНИЕ"
+                                )
+                            )
+
+                            if not same:
+                                raise ValueError(
+                                    "Расхождение повторного чтения."
+                                )
+
+                        successful += 1
+                        del raw
+
+                    except Exception as error:
+                        lines.append(
+                            f"ОШИБКА: {error}"
+                        )
+
+                    progress.setValue(index + 2)
+
+                self.verify_source()
+
+                lines.extend([
+                    "",
+                    "=" * 46,
+                    "РЕЗУЛЬТАТ",
+                    f"Успешно прочитано: "
+                    f"{successful} / {len(self.frames)}",
+                    "Исходный файл не редактировался.",
+                    "GV рассчитаны до экранной обработки.",
+                    "Modality LUT и VOI LUT не применялись.",
+                    "Совпадение байтов не подтверждает "
+                    "историю формирования снимка.",
+                    "Калибровка объекта не подтверждена.",
+                    "Необходима сверка со штатным ПО.",
+                    "КОНЕЦ ОТЧЁТА",
+                ])
 
             Path(target).write_text(
                 "\n".join(lines),
@@ -3196,15 +4802,25 @@ class DefectVision(QMainWindow):
             )
 
             self.statusBar().showMessage(
-                "Диагностика сохранена."
+                "Диагностика сохранена: " + target
             )
 
         except Exception as error:
             QMessageBox.warning(
                 self,
-                "Ошибка сохранения",
+                "Ошибка диагностики",
                 str(error),
             )
+
+        finally:
+            if progress is not None:
+                progress.close()
+
+            self.busy = False
+
+    # ------------------------------------------------------
+    # PDF
+    # ------------------------------------------------------
 
     def export_pdf(self):
         if not self.record or not self.frames:
@@ -3218,7 +4834,7 @@ class DefectVision(QMainWindow):
         if not self.save_record():
             QMessageBox.warning(
                 self,
-                "Ошибка",
+                "PDF",
                 "Не удалось сохранить карточку.",
             )
             return
@@ -3240,6 +4856,8 @@ class DefectVision(QMainWindow):
             target += ".pdf"
 
         try:
+            self.verify_source()
+
             if Path(target).resolve() == self.path.resolve():
                 raise ValueError(
                     "Нельзя перезаписать снимок."
@@ -3252,38 +4870,46 @@ class DefectVision(QMainWindow):
                     str(value)
                 ).replace("\n", "<br>")
 
-            rows = []
+            details = "".join(
+                f"<p><b>{esc(name)}:</b> "
+                f"{esc(card.get(key, ''))}</p>"
+                for key, name in CARD_FIELDS
+            )
 
-            for i, frame in enumerate(
+            rows = []
+            reviewed = 0
+            recheck = 0
+
+            for i, entry in enumerate(
                 self.record["frames"]
             ):
                 measurements = [
                     self.measurement_text(
                         line,
-                        frame.get("scale", 0),
+                        entry.get("scale", 0),
                     )
-                    for line in frame.get("lines", [])
+                    for line in entry.get("lines", [])
                 ]
 
-                review = (
-                    "Просмотрено"
-                    if frame.get("reviewed")
-                    else "НЕ ПРОСМОТРЕНО"
-                )
+                if entry.get("recheck"):
+                    status = "ПОВТОРНАЯ ПРОВЕРКА"
+                    recheck += 1
+
+                elif entry.get("reviewed"):
+                    status = "Просмотрено"
+                    reviewed += 1
+
+                else:
+                    status = "НЕ ПРОСМОТРЕНО"
 
                 rows.append(
                     "<tr>"
                     f"<td>{i + 1}</td>"
-                    f"<td>{esc(review)}</td>"
-                    f"<td>{esc(frame.get('notes', ''))}</td>"
+                    f"<td>{esc(status)}</td>"
+                    f"<td>{esc(entry.get('notes', ''))}</td>"
                     f"<td>{esc(chr(10).join(measurements))}</td>"
                     "</tr>"
                 )
-
-            reviewed = sum(
-                bool(f.get("reviewed"))
-                for f in self.record["frames"]
-            )
 
             body = f"""
             <html>
@@ -3294,8 +4920,11 @@ class DefectVision(QMainWindow):
                 font-size: 10pt;
             }}
             h1 {{
-                font-size: 16pt;
                 text-align: center;
+                font-size: 16pt;
+            }}
+            p {{
+                margin: 4px;
             }}
             table {{
                 border-collapse: collapse;
@@ -3311,36 +4940,15 @@ class DefectVision(QMainWindow):
             <h1>ПРОЕКТ ЗАКЛЮЧЕНИЯ РК</h1>
             <p><b>Не является утверждённым
             заключением.</b></p>
-
             <p>Дата формирования:
             {datetime.now().strftime("%d.%m.%Y")}</p>
-
-            <p>Заключение №:
-            {esc(card.get("report", ""))}</p>
-
-            <p>Линия:
-            {esc(card.get("line", ""))}</p>
-
-            <p>Сварное соединение:
-            {esc(card.get("joint", ""))}</p>
-
-            <p>Диаметр:
-            {esc(card.get("diameter", ""))}</p>
-
-            <p>Толщина стенки:
-            {esc(card.get("thickness", ""))}</p>
-
-            <p>Клеймо сварщика:
-            {esc(card.get("welder", ""))}</p>
-
-            <p>Нормативный документ:
-            {esc(card.get("standard", ""))}</p>
-
+            {details}
             <p>Файл: {esc(self.path.name)}</p>
-
-            <p>Всего экспозиций: {len(self.frames)}.
-            Просмотрено оператором: {reviewed}.</p>
-
+            <p>Количество экспозиций:
+            {len(self.frames)}</p>
+            <p>Просмотрено: {reviewed}.
+            Повторная проверка: {recheck}.</p>
+            <br>
             <table>
             <tr>
             <th>№</th>
@@ -3350,23 +4958,20 @@ class DefectVision(QMainWindow):
             </tr>
             {''.join(rows)}
             </table>
-
+            <br>
             <p>Решение специалиста:
-            _______________________________</p>
-
+            ______________________________</p>
             <p>Контроль произвёл:
-            _______________________________</p>
-
+            ______________________________</p>
             <p>Заключение выдал:
-            _______________________________</p>
-
+            ______________________________</p>
             <p>Проверено:
-            _______________________________</p>
-
+            ______________________________</p>
+            <br>
             <p>Автоматическая нормативная оценка
             не выполнялась. Масштаб и измерения
-            требуют проверки. Документ сформирован
-            экспериментальной программой.</p>
+            требуют проверки.</p>
+            <p>{APP_NAME}. Экспериментальная версия.</p>
             </body></html>
             """
 
@@ -3375,7 +4980,6 @@ class DefectVision(QMainWindow):
 
             document = QTextDocument()
             document.setHtml(body)
-
             document.print_(writer)
 
             del writer
@@ -3400,11 +5004,15 @@ class DefectVision(QMainWindow):
             )
 
     def closeEvent(self, event):
+        if self.busy:
+            event.ignore()
+            return
+
         if not self.save_record():
             answer = QMessageBox.question(
                 self,
                 "Карточка не сохранена",
-                "Закрыть программу без сохранения?",
+                "Закрыть без сохранения?",
             )
 
             if answer != QMessageBox.Yes:
@@ -3412,9 +5020,19 @@ class DefectVision(QMainWindow):
                 return
 
         self.watch_timer.stop()
+        self.thumb_timer.stop()
+        self.render_timer.stop()
+
+        QApplication.instance().removeEventFilter(
+            self
+        )
 
         event.accept()
 
+
+# ==========================================================
+# ОФОРМЛЕНИЕ
+# ==========================================================
 
 STYLE = """
 QWidget {
@@ -3430,14 +5048,14 @@ QMainWindow {
 
 QLabel#title {
     color: #38bdf8;
-    font-size: 24px;
+    font-size: 22px;
     font-weight: bold;
-    padding: 5px;
+    padding: 4px;
 }
 
 QLabel#imageTitle {
     color: #8cdaff;
-    font-size: 15px;
+    font-size: 14px;
     font-weight: bold;
     padding: 5px;
     background: #172535;
@@ -3447,14 +5065,14 @@ QLabel#warning {
     color: #fbbf24;
     background: #332712;
     border: 1px solid #73551c;
-    padding: 7px;
+    padding: 6px;
     border-radius: 4px;
 }
 
 QPushButton {
     background: #223650;
     border: 1px solid #385574;
-    padding: 8px;
+    padding: 6px;
     border-radius: 5px;
 }
 
@@ -3467,6 +5085,11 @@ QPushButton:pressed {
     background: #0369a1;
 }
 
+QPushButton:disabled {
+    color: #64748b;
+    background: #17202e;
+}
+
 QListWidget {
     background: #111d2c;
     border: 1px solid #344962;
@@ -3475,12 +5098,16 @@ QListWidget {
 }
 
 QListWidget::item {
-    padding: 7px;
+    padding: 5px;
 }
 
 QListWidget::item:selected {
     background: #07577f;
     color: white;
+}
+
+QListWidget::item:hover {
+    background: #203e56;
 }
 
 QPlainTextEdit,
@@ -3495,11 +5122,16 @@ QComboBox {
     padding: 5px;
 }
 
+QComboBox QAbstractItemView {
+    background: #152639;
+    selection-background-color: #07577f;
+}
+
 QGroupBox {
     border: 1px solid #31465f;
     border-radius: 5px;
-    margin-top: 10px;
-    padding-top: 12px;
+    margin-top: 8px;
+    padding-top: 10px;
     color: #b8d9ef;
 }
 
@@ -3515,7 +5147,7 @@ QTabWidget::pane {
 
 QTabBar::tab {
     background: #1c2c40;
-    padding: 9px;
+    padding: 8px;
     border: 1px solid #344962;
 }
 
@@ -3551,6 +5183,28 @@ QScrollArea {
     border: none;
 }
 
+QScrollBar:vertical {
+    background: #101722;
+    width: 13px;
+}
+
+QScrollBar::handle:vertical {
+    background: #36536f;
+    border-radius: 5px;
+    min-height: 25px;
+}
+
+QScrollBar:horizontal {
+    background: #101722;
+    height: 13px;
+}
+
+QScrollBar::handle:horizontal {
+    background: #36536f;
+    border-radius: 5px;
+    min-width: 25px;
+}
+
 QStatusBar {
     background: #172535;
     color: #86efac;
@@ -3558,6 +5212,16 @@ QStatusBar {
 
 QGraphicsView {
     border: 1px solid #3a4e67;
+}
+
+QProgressBar {
+    border: 1px solid #385574;
+    border-radius: 4px;
+    text-align: center;
+}
+
+QProgressBar::chunk {
+    background: #0284c7;
 }
 """
 
@@ -3581,7 +5245,10 @@ def exception_handler(exc_type, value, tb):
             exist_ok=True,
         )
 
-        error_file = error_dir / "DefectVision_Error.txt"
+        error_file = (
+            error_dir
+            / "DefectVision_Error.txt"
+        )
 
         error_file.write_text(
             message,
