@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.3.6 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.3.7 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import math
@@ -32,11 +32,12 @@ from PySide6.QtWidgets import (
 )
 import WeldRegion
 import WeldTools
+import IndicationReview
 import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3.6"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3.7"
 FILTERS = [
     "Без усиления",
     "Локальный контраст",
@@ -336,6 +337,8 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
         p.restore()
 
     def mousePressEvent(self, event):
+        if getattr(self, "review", None) and self.review.click(event):
+            return
         if self.grab_band(event):
             return
         if self.picking and event.button() == Qt.MouseButton.RightButton:
@@ -353,7 +356,11 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
     def paintEvent(self, event):
         super().paintEvent(event)
         if self.image is None or not (
-            self.weld_tracks or self.regions or self.marker or self.snr_rect
+            self.weld_tracks
+            or (getattr(self, "review", None) and self.review.active)
+            or self.regions
+            or self.marker
+            or self.snr_rect
         ):
             return
         p = QPainter(self)
@@ -361,7 +368,10 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
             t = QTransform()
             self.apply_transform(t)
             self.draw_weld(p, t)
-            self.extras(p, t)
+            if getattr(self, "review", None) and self.review.active:
+                self.review.paint(p, t)
+            else:
+                self.extras(p, t)
             for name, color in zip(("A", "B"), COLORS):
                 rect = (self.regions or {}).get(name)
                 if not rect:
@@ -558,7 +568,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.3.6 · Шов · Industrial Digital Radiography"
+            "RedUsersLab 1.5.3.7 · Шов · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -765,7 +775,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3.6</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3.7</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1038,6 +1048,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         proc.insertLayout(6, controls)
         proc.insertWidget(7, self.weld_note)
         self.setup_bands(proc)
+        self.review = IndicationReview.Review(self, head, icon)
         self.options.layout().addWidget(
             self.button("Заменить контур по ROI", self.use_box)
         )
@@ -1056,10 +1067,15 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             "Ctrl+O   Открыть снимок      ·      Tab   Скрыть панели      ·      F11   Полный экран"
         )
 
+    def apply_orientation(self):
+        super().apply_orientation()
+        if hasattr(self, "review") and self.review.active and self.review.idx >= 0:
+            self.review.select(self.review.idx)
+
     def toggle_panels(self):
         visible = self.left_panel.isHidden()
         self.left_panel.setVisible(visible)
-        self.tabs.setVisible(visible)
+        self.tabs.setVisible(visible and not self.review.active)
         self.inspector.setVisible(visible)
 
     def populate_lines(self, menu, hit):
@@ -1295,6 +1311,9 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
                 )
             else:
                 self.weld_note.setText(f"Зон: {len(result[1])}  ·  Проверьте контуры")
+
+            if result is None:
+                self.review.sync()
 
         if fr.get("manual_weld"):
             finish(fr["manual_weld"])
