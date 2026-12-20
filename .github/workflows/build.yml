@@ -1,4 +1,4 @@
-name: Build DefectVision Windows
+name: Build RedUsersLab Windows x64
 
 on:
   workflow_dispatch:
@@ -13,42 +13,193 @@ jobs:
   build:
     runs-on: windows-2022
 
+    timeout-minutes: 45
+
     steps:
-      - name: Download project
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Python
+      - name: Setup Python x64
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           architecture: "x64"
 
-      - name: Install dependencies
+      - name: Upgrade pip
         run: |
           python -m pip install --upgrade pip
-          pip install PySide6
-          pip install numpy
-          pip install opencv-python-headless
-          pip install pydicom
-          pip install tifffile
-          pip install imagecodecs
-          pip install pylibjpeg
-          pip install pylibjpeg-libjpeg
-          pip install pylibjpeg-openjpeg
-          pip install pyinstaller
 
-      - name: Check source code
+      - name: Install application dependencies
+        run: |
+          python -m pip install "PySide6>=6.7,<6.11" "numpy>=1.26,<3" "opencv-python-headless>=4.10,<5" "pydicom>=3.0,<4" "tifffile>=2024.1.1" "imagecodecs" "pylibjpeg>=2" "pylibjpeg-libjpeg" "pylibjpeg-openjpeg" "pyinstaller>=6.10,<7"
+
+      - name: Verify Python syntax
         run: |
           python -m py_compile DefectVision.py
 
-      - name: Build EXE
-        shell: cmd
+      - name: Verify imports
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed --name DefectVision_PRO --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs DefectVision.py
+          python -c "import PySide6; import numpy; import cv2; import pydicom; import tifffile; import imagecodecs; import DefectVision; print('RedUsersLab imports OK')"
 
-      - name: Upload Windows application
+      - name: Test image processing and reference table
+        shell: pwsh
+        run: |
+          @'
+          import numpy as np
+          import DefectVision as dv
+
+          raw = np.linspace(
+              0, 40000, 512 * 256, dtype=np.uint16
+          ).reshape(256, 512)
+
+          raw.setflags(write=False)
+
+          limits = dv.robust_limits(raw)
+
+          for mode in range(len(dv.MODES)):
+              settings = dict(dv.DEFAULT_SETTINGS)
+              settings["mode"] = mode
+              result = dv.process_image(
+                  raw, "MONOCHROME1", limits, settings
+              )
+              assert result.shape == raw.shape
+              assert result.dtype == np.uint8
+
+          assert not raw.flags.writeable
+
+          row = next(
+              r for r in dv.NORM_TABLE[1] if 5.54 <= r[0]
+          )
+
+          assert row[1:] == (1.0, 3.0, 5.0, 10.0)
+
+          row = next(
+              r for r in dv.NORM_TABLE[2] if 14.27 <= r[0]
+          )
+
+          assert row[1:] == (2.5, 10.0, 15.0, 25.0)
+
+          print("Processing and table checks passed.")
+          '@ | python -
+
+      - name: Qt interface smoke test
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          @'
+          from PySide6.QtWidgets import QApplication
+          import DefectVision as dv
+
+          app = QApplication([])
+
+          app.setApplicationName("RedUsersLabBuildTest")
+          app.setOrganizationName("RedUsersLabBuildTest")
+
+          window = dv.RedUsersLab()
+          window.show()
+
+          app.processEvents()
+
+          window.close()
+
+          print("Qt interface created successfully.")
+          '@ | python -
+
+      - name: Build portable RedUsersLab
+        shell: cmd
+        run: >
+          python -m PyInstaller
+          --noconfirm
+          --clean
+          --onedir
+          --windowed
+          --name RedUsersLab
+          --contents-directory _internal
+          --collect-all pydicom
+          --collect-all pylibjpeg
+          --collect-all imagecodecs
+          --collect-all tifffile
+          --hidden-import=pydicom.pixels
+          --hidden-import=pydicom.pixels.decoders
+          --hidden-import=libjpeg
+          --hidden-import=openjpeg
+          --copy-metadata pylibjpeg
+          --copy-metadata pylibjpeg-libjpeg
+          --copy-metadata pylibjpeg-openjpeg
+          DefectVision.py
+
+      - name: Create portable folders and documentation
+        shell: pwsh
+        run: |
+          $root = "dist\RedUsersLab"
+
+          New-Item -ItemType Directory -Force -Path "$root\Models"
+          New-Item -ItemType Directory -Force -Path "$root\Templates"
+          New-Item -ItemType Directory -Force -Path "$root\Standards"
+
+          @"
+          RedUsersLab
+          Industrial Digital Radiography
+          Version 1.5.0
+
+          Windows 10 / 11 x64
+
+          Extract the entire archive before starting.
+
+          Run RedUsersLab.exe
+
+          Do not remove or move the _internal directory.
+
+          The application operates locally.
+          No separate Python installation is required.
+
+          This is a test build.
+
+          Image processing and measurements require
+          independent validation by qualified personnel.
+
+          No trained AI model is included.
+          "@ | Set-Content "$root\README.txt" -Encoding UTF8
+
+          @"
+          Reserved for future validated ONNX models.
+          No trained model is included in version 1.5.0.
+          "@ | Set-Content "$root\Models\README.txt" -Encoding UTF8
+
+          @"
+          Reserved for report and journal templates.
+          "@ | Set-Content "$root\Templates\README.txt" -Encoding UTF8
+
+          @"
+          Reserved for approved normative profiles.
+          Verify document designation and edition before use.
+          "@ | Set-Content "$root\Standards\README.txt" -Encoding UTF8
+
+      - name: Verify portable package
+        shell: pwsh
+        run: |
+          if (!(Test-Path "dist\RedUsersLab\RedUsersLab.exe")) {
+            throw "RedUsersLab.exe not found"
+          }
+
+          if (!(Test-Path "dist\RedUsersLab\_internal")) {
+            throw "_internal folder not found"
+          }
+
+          $size = (
+            Get-ChildItem "dist\RedUsersLab" -Recurse -File |
+            Measure-Object -Property Length -Sum
+          ).Sum
+
+          Write-Host "Portable package size:"
+          Write-Host ([math]::Round($size / 1MB, 2)) "MB"
+
+      - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: DefectVision-Windows-x64
-          path: dist/DefectVision_PRO.exe
+          name: RedUsersLab-1.5.0-Windows-x64
+          path: dist/
           if-no-files-found: error
+          retention-days: 30
+          compression-level: 6
