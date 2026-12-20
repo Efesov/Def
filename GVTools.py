@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.3.3 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.3.4 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import math
@@ -31,11 +31,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 import WeldRegion
+import WeldTools
 import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3.3"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3.4"
 FILTERS = [
     "Без усиления",
     "Локальный контраст",
@@ -257,6 +258,13 @@ def render_quiet(amount, mode, strength, *args):
     return suppress_grain(normal, args[0], amount)
 
 
+def render_inside(original, tracks, width, amount, mode, strength, *args):
+    if not tracks:
+        return original.copy()
+    processed = render_quiet(amount, mode, strength, *args)
+    return WeldTools.local_image(processed, original, tracks, width)
+
+
 def number(v):
     return f"{v:.2f}".replace(".", ",") if v is not None else "—"
 
@@ -292,7 +300,7 @@ def export_profile(path, data, scale, frame, index, width=1):
             )
 
 
-class GVCanvas(cards.LineCanvas):
+class GVCanvas(WeldTools.Editable, cards.LineCanvas):
     regions = None
     marker = None
     picking = None
@@ -315,7 +323,7 @@ class GVCanvas(cards.LineCanvas):
             for sign in (-1, 1):
                 indices = range(len(u)) if sign == -1 else reversed(range(len(u)))
                 for i in indices:
-                    x, y = float(u[i]), float(v[i] + sign * r * self.weld_width)
+                    x, y = float(u[i]), float(v[i] + sign * r[i] * self.weld_width)
                     pt = t.map(QPointF(y, x) if vertical else QPointF(x, y))
                     if sign == -1 and i == 0:
                         path.moveTo(pt)
@@ -328,6 +336,8 @@ class GVCanvas(cards.LineCanvas):
         p.restore()
 
     def mousePressEvent(self, event):
+        if self.grab_band(event):
+            return
         if self.picking and event.button() == Qt.MouseButton.RightButton:
             self.cancelled.emit()
             event.accept()
@@ -351,6 +361,7 @@ class GVCanvas(cards.LineCanvas):
             t = QTransform()
             self.apply_transform(t)
             self.draw_weld(p, t)
+            self.extras(p, t)
             for name, color in zip(("A", "B"), COLORS):
                 rect = (self.regions or {}).get(name)
                 if not rect:
@@ -543,11 +554,11 @@ QStatusBar {background:#10151c;color:#8da2b8}
 """
 
 
-class RedUsersLab153(cards.RedUsersLab152):
+class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.3.3 · Шов · Industrial Digital Radiography"
+            "RedUsersLab 1.5.3.4 · Шов · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -754,7 +765,7 @@ class RedUsersLab153(cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3.3</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3.4</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -822,11 +833,14 @@ class RedUsersLab153(cards.RedUsersLab152):
                 ("Проект отчёта PDF    Ctrl+P", self.export_pdf),
             ],
         )
+        logo.setToolTip("RedUsersLab · by Алексей Ефесов")
         add(head, logo)
         head.addSpacing(15)
         add(head, opening, archive_btn, self.cards_button, self.gv_button)
         head.addStretch()
-        add(head, view, more)
+        credit = QLabel("© Алексей Ефесов")
+        credit.setStyleSheet("color:#9baec3;font-size:12px;padding-right:10px")
+        add(head, credit, view, more)
         left = self.left_panel.layout()
         left.setSpacing(6)
         left.itemAt(0).widget().setText("СНИМКИ")
@@ -1023,6 +1037,10 @@ class RedUsersLab153(cards.RedUsersLab152):
         controls.addWidget(self.band_width)
         proc.insertLayout(6, controls)
         proc.insertWidget(7, self.weld_note)
+        self.setup_bands(proc)
+        self.options.layout().addWidget(
+            self.button("Заменить контур по ROI", self.use_box)
+        )
         seam_key = QShortcut(QKeySequence("Ctrl+W"), self)
         seam_key.activated.connect(self.weld_button.click)
         self.shortcuts.append(seam_key)
@@ -1213,8 +1231,8 @@ class RedUsersLab153(cards.RedUsersLab152):
         vertical, tracks = view.weld_tracks
         x0 = min(float(u.min()) for u, v, r in tracks)
         x1 = max(float(u.max()) for u, v, r in tracks)
-        y0 = min(float(v.min() - r * view.weld_width) for u, v, r in tracks)
-        y1 = max(float(v.max() + r * view.weld_width) for u, v, r in tracks)
+        y0 = min(float((v - r * view.weld_width).min()) for u, v, r in tracks)
+        y1 = max(float((v + r * view.weld_width).max()) for u, v, r in tracks)
         if vertical:
             x0, y0, x1, y1 = y0, x0, y1, x1
         view.center_x = (x0 + x1) / 2
@@ -1227,15 +1245,24 @@ class RedUsersLab153(cards.RedUsersLab152):
 
     def change_band(self, value):
         self.view.weld_width = value / 100.0
+        if self.view.weld_tracks and self.raw is not None:
+            self.current_record()["weld_pct"] = value
+            self.mark_dirty()
+            self.changed_shape()
         self.view.update()
 
     def reset_weld(self):
+        self.edit_band.setChecked(False)
+        self.edits.clear()
+        self.options.hide()
+        self.view.drag_band = None
         self.weld_generation += 1
         if self.weld_job is not None:
             self.weld_job.cancel()
             self.weld_job = None
         self.jump_weld.setEnabled(False)
         self.view.weld_tracks = None
+        self.find_hints()
         self.view.update()
         self.band_width.setEnabled(False)
         self.weld_note.setVisible(self.weld_button.isChecked())
@@ -1243,8 +1270,12 @@ class RedUsersLab153(cards.RedUsersLab152):
 
     def search_weld(self, *args):
         self.reset_weld()
+        if self.raw is not None and self.inside_only.isChecked():
+            self.render_band()
         if self.raw is None or not self.weld_button.isChecked():
             return
+        fr = self.current_record()
+        self.band_width.setValue(fr.get("weld_pct", 100))
         key = (self.frame_token, self.weld_generation)
         self.weld_note.setText("Поиск по исходным GV…")
 
@@ -1252,7 +1283,8 @@ class RedUsersLab153(cards.RedUsersLab152):
             if key != (self.frame_token, self.weld_generation):
                 return
             self.weld_job = None
-            self.view.weld_tracks = result
+            self.view.weld_tracks = WeldTools.arrays(result)
+            self.ready_shape()
             self.view.weld_hidden = self.space_held
             self.view.update()
             self.jump_weld.setEnabled(result is not None)
@@ -1264,6 +1296,10 @@ class RedUsersLab153(cards.RedUsersLab152):
             else:
                 self.weld_note.setText(f"Зон: {len(result[1])}  ·  Проверьте контуры")
 
+        if fr.get("manual_weld"):
+            finish(fr["manual_weld"])
+            self.weld_note.setText("Ручные границы · сохранены для кадра")
+            return
         self.weld_job = self.submit(
             WeldRegion.locate,
             (self.raw, self.frames[self.index]["photo"]),
@@ -1566,7 +1602,18 @@ class RedUsersLab153(cards.RedUsersLab152):
             fr = self.current_record() or {}
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
-            if fr.get("quiet_on"):
+            if self.inside_only.isChecked() and self.weld_button.isChecked():
+                arguments = (
+                    self.original,
+                    self.view.weld_tracks,
+                    self.view.weld_width,
+                    fr.get("quiet_power", 30) if fr.get("quiet_on") else 0,
+                    mode,
+                    strength,
+                    *arguments,
+                )
+                function = render_inside
+            elif fr.get("quiet_on"):
                 arguments = (fr.get("quiet_power", 30), mode, strength, *arguments)
                 function = render_quiet
             elif mode in (1, 2, 3, 4, 5) and strength:
@@ -1589,6 +1636,16 @@ class RedUsersLab153(cards.RedUsersLab152):
                 self.title_label.setText(
                     self.title_label.text()
                     + f"  ·  Зерно ↓ {fr.get('quiet_power',30)}%"
+                )
+
+            if self.inside_only.isChecked() and self.weld_button.isChecked():
+                self.title_label.setText(
+                    self.title_label.text()
+                    + (
+                        " · Только шов"
+                        if self.view.weld_tracks
+                        else " · Оригинал без зоны"
+                    )
                 )
 
 
