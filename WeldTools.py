@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.3.6 · © Алексей Ефесов. Interactive weld bands and visual screening."""
+"""RedUsersLab 1.5.3.7 · © Алексей Ефесов. Interactive weld bands and visual screening."""
 
 import cv2
 import numpy as np
@@ -483,10 +483,14 @@ class Workbench:
         mode = self.screen_mode.currentIndex()
         self.sensitivity_mode.setVisible(bool(mode and self.view.weld_tracks))
         self.view.mark_kind = mode
+        if hasattr(self, "review"):
+            self.review.sync()
         if not mode or self.raw is None or not self.view.weld_tracks:
             return
         self.hint_label.setText("Поиск по исходным GV…")
         self.hint_label.show()
+        if hasattr(self, "review"):
+            self.review.sync()
 
         def finish(results):
             if key != self.hint_key:
@@ -503,9 +507,14 @@ class Workbench:
                 f"{info} · {len(results)} из макс. 24. Сверьте вручную."
             )
 
+            if hasattr(self, "review"):
+                self.review.sync()
+
         def failed(msg):
             if key == self.hint_key:
                 self.hint_label.setText(msg)
+                if hasattr(self, "review"):
+                    self.review.sync()
 
         self.hint_job = self.submit(
             screen,
