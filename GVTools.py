@@ -69,6 +69,13 @@ def contrast(a, b):
     return delta, 100 * abs(delta) / abs(b[1]) if b[1] else None
 
 
+def cnr(a, b):
+    """Descriptive two-ROI metric using population standard deviation of B."""
+    if b[0] < 2 or b[2] <= 0:
+        return None
+    return abs(a[1] - b[1]) / b[2]
+
+
 def enhance(image, mode, strength):
     """Display-only processing after the engine's windowing. Never write into source."""
     if not mode or not strength:
@@ -188,6 +195,7 @@ dv.ImageCanvas = GVCanvas
 
 
 class Graph(QWidget):
+    bounds = None
     hover = Signal(int)
 
     def __init__(self):
@@ -239,7 +247,7 @@ class Graph(QWidget):
                 return
             d, x, y, g = self.data
             box = self.box()
-            lo, hi = float(g.min()), float(g.max())
+            lo, hi = self.bounds or (float(g.min()), float(g.max()))
             if lo == hi:
                 lo -= 0.5
                 hi += 0.5
@@ -291,7 +299,7 @@ class Graph(QWidget):
 class RedUsersLab153(cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RedUsersLab 1.5.3 · Industrial Digital Radiography")
+        self.setWindowTitle("RedUsersLab 1.5.3 · CNR · Industrial Digital Radiography")
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
         self.gv_dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea)
@@ -309,11 +317,23 @@ class RedUsersLab153(cards.RedUsersLab152):
         self.selector.currentIndexChanged.connect(self.refresh_profile)
         self.new_line = self.button("Новая линия", lambda: self.tool("line"))
         self.csv_button = self.button("CSV", self.save_profile_csv)
+        self.copy_button = self.button("Копировать", self.copy_samples)
+        self.copy_button.setToolTip("Копировать профиль в Excel через буфер обмена")
+        self.axis = QComboBox()
+        self.axis.addItems(["Y · профиль", "Y · весь кадр", "Y · от нуля"])
+        self.axis.currentIndexChanged.connect(self.refresh_profile)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
-        for obj in [self.selector, self.new_line, self.csv_button, self.summary]:
+        for obj in [
+            self.selector,
+            self.new_line,
+            self.csv_button,
+            self.copy_button,
+            self.axis,
+            self.summary,
+        ]:
             row.addWidget(obj)
-        row.setStretch(3, 1)
+        row.setStretch(5, 1)
         self.graph = Graph()
         self.graph.setToolTip(
             "Значения исходных пикселей вдоль линии, без интерполяции. Равномерный шаг ≤ 1 px, один пиксель может встретиться повторно."
@@ -346,7 +366,7 @@ class RedUsersLab153(cards.RedUsersLab152):
         layout.addWidget(self.result)
         layout.addWidget(
             self.label(
-                "ΔGV = среднее A − среднее B. Контраст = |ΔGV| / |среднее B| × 100 %. σ рассчитана по всем пикселям области."
+                "Контраст = |ΔGV| / |среднее B| × 100 %. CNR = |ΔGV| / σ фона B. Используются все пиксели B. Без нормирования."
             )
         )
         layout.addStretch()
@@ -487,6 +507,8 @@ class RedUsersLab153(cards.RedUsersLab152):
         self.view.marker = None
         self.view.update()
         self.csv_button.setEnabled(False)
+        self.copy_button.setEnabled(False)
+        self.graph.bounds = None
         self.graph.assign(None, 0)
         self.readout.setText(
             "GV до обработки · Шаг вдоль линии до 1 px. Повторные пиксели возможны."
@@ -499,6 +521,14 @@ class RedUsersLab153(cards.RedUsersLab152):
         except ValueError as exc:
             self.summary.setText(str(exc))
             return
+        if self.axis.currentIndex() == 1:
+            self.graph.bounds = tuple(self.stats[:2])
+        elif self.axis.currentIndex() == 2:
+            self.graph.bounds = (
+                min(0.0, float(data[3].min())),
+                max(0.0, float(data[3].max())),
+            )
+        self.copy_button.setEnabled(True)
         self.graph.assign(data, self.scale.value())
         self.csv_button.setEnabled(True)
         g = data[3]
@@ -525,6 +555,27 @@ class RedUsersLab153(cards.RedUsersLab152):
                     f"{len(g)} отсчётов  ·  Размах GV {number(np.ptp(g))}  ·  Наведите курсор на график"
                 )
         self.view.update()
+
+    def copy_samples(self):
+        if self.graph.data is None:
+            return
+        scale = self.graph.scale
+        rows = ["Экспозиция\tЛиния\tПуть px\tПуть мм\tX px\tY px\tGV"]
+        for d, x, y, g in zip(*self.graph.data):
+            values = (
+                self.index + 1,
+                self.selector.currentIndex() + 1,
+                float(d),
+                float(d * scale) if scale else "",
+                int(x),
+                int(y),
+                float(g),
+            )
+            rows.append("\t".join(str(v).replace(".", ",") for v in values))
+        QApplication.clipboard().setText("\n".join(rows))
+        self.statusBar().showMessage(
+            f"Профиль скопирован. Отсчётов: {len(rows)-1}", 3000
+        )
 
     def save_profile_csv(self):
         if self.graph.data is None:
@@ -579,7 +630,11 @@ class RedUsersLab153(cards.RedUsersLab152):
         if len(stats) == 2:
             delta, pct = contrast(stats["A"], stats["B"])
             text = number(pct) + " %" if pct is not None else "не определён (B = 0)"
-            self.result.setText(f"ΔGV  {number(delta)}    ·    Контраст  {text}")
+            ratio = cnr(stats["A"], stats["B"])
+            display = number(ratio) if ratio is not None else "не определён (σ B = 0)"
+            self.result.setText(
+                f"ΔGV  {number(delta)}    ·    Контраст  {text}\nCNR (A/B)  {display}"
+            )
 
     def filter_changed(self, *args):
         fr = self.current_record()
