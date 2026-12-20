@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.3 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.3.1 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import math
@@ -34,8 +34,15 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3"
-FILTERS = ["Без усиления", "Локальный контраст", "Мелкие детали", "Снижение шума"]
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3.1"
+FILTERS = [
+    "Без усиления",
+    "Локальный контраст",
+    "Мелкие детали",
+    "Снижение шума",
+    "Шов · обзор",
+    "Шов · детали",
+]
 COLORS = ("#47dfcf", "#ffbf69")
 CENTER = Qt.AlignmentFlag.AlignCenter
 
@@ -132,8 +139,65 @@ def enhance(image, mode, strength):
     return cv2.addWeighted(image, 1 - alpha, target, alpha, 0)
 
 
+def weld_view(raw, photo, limits, settings, base, mode, strength):
+    """Blend local structure from native GV into the current view. Display only."""
+    if strength <= 0:
+        return base
+    if mode not in (4, 5):
+        raise ValueError("Неизвестный режим шва")
+    fine = mode == 5
+    # Median absolute difference between adjacent pixels, sampled across the image.
+    sample = raw[::5, ::4].astype(np.float32)
+    neighbor = raw[::5, 1::4].astype(np.float32)
+    diff = sample[:, : neighbor.shape[1]] - neighbor
+    sigma = float(np.median(np.abs(diff))) / 0.953872 if diff.size else 0.0
+    span = max(float(limits[1] - limits[0]), 1e-10)
+    floor = max(sigma, span / 1200)
+    sign = (-1 if photo == "MONOCHROME1" else 1) * (-1 if settings["negative"] else 1)
+    result = np.empty_like(base)
+    # Bounded scratch space for large exposures. Overlap covers all local kernels.
+    radius = 10 if fine else 26
+    margin = 4 * radius + 16
+    h, w = raw.shape
+    alpha = min(100, strength) / 100
+    for start in range(0, h, 1024):
+        for left in range(0, w, 2048):
+            end = min(start + 1024, h)
+            right = min(left + 2048, w)
+            y = max(0, start - margin)
+            x = max(0, left - margin)
+            block = raw[y : end + margin, x : right + margin].astype(np.float32)
+            smooth = cv2.GaussianBlur(block, (0, 0), 0.95 if fine else 1.65)
+            # Three box passes approximate a wide Gaussian with no resize seams.
+            trend = smooth
+            for _ in range(3):
+                trend = cv2.blur(trend, (2 * radius + 1,) * 2)
+            band = smooth - trend
+            broad = cv2.GaussianBlur(band, (0, 0), 1.85 if fine else 3.2)
+            residual = band - broad
+            noise2 = (floor * (0.62 if fine else 0.43)) ** 2
+            band = broad + residual * (
+                residual * residual / (residual * residual + noise2)
+            )
+            # Reduce gain on steep transitions, including labels and edges.
+            rms = cv2.blur(band * band, (2 * radius + 1,) * 2)
+            z = band / np.sqrt(rms * 0.52 + (floor * (2.1 if fine else 2.65)) ** 2)
+            detail = 128 + sign * 98 * np.tanh(z)
+            sl = np.s_[start:end, left:right]
+            local = detail[start - y : end - y, left - x : right - x]
+            # Retain underlying brightness at maximum setting.
+            weight = alpha * 0.78
+            result[sl] = cv2.addWeighted(
+                base[sl], 1 - weight, local, weight, 0, dtype=cv2.CV_8U
+            )
+    return result
+
+
 def render_filtered(mode, strength, *args):
-    return enhance(dv.process_image(*args), mode, strength)
+    base = dv.process_image(*args)
+    if mode in (4, 5):
+        return weld_view(*args[:4], base, mode, strength)
+    return enhance(base, mode, strength)
 
 
 def number(v):
@@ -396,7 +460,7 @@ class RedUsersLab153(cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.3 · SNR / CNR · Industrial Digital Radiography"
+            "RedUsersLab 1.5.3.1 · Шов · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -482,7 +546,7 @@ class RedUsersLab153(cards.RedUsersLab152):
         self.filter_mode.addItems(FILTERS)
         self.strength = QSlider(Qt.Orientation.Horizontal)
         self.strength.setRange(0, 100)
-        self.strength.setValue(40)
+        self.strength.setValue(60)
         self.amount = QLabel("40 %")
         fl.addWidget(self.filter_mode)
         self.row(fl, QLabel("Сила"), self.strength, self.amount)
@@ -492,7 +556,7 @@ class RedUsersLab153(cards.RedUsersLab152):
         self.row(fl, self.reset_filter, self.button("Сравнение", self.toggle_compare))
         fl.addWidget(
             self.label(
-                "Фильтр применяется после основной обработки только на текущей экспозиции. Для проверки удерживайте пробел с фокусом на снимке."
+                "Режимы шва используют исходные GV. Возможны ореолы и усиление шума. Сверяйте с оригиналом, удерживая пробел на снимке."
             )
         )
         fl.addStretch()
@@ -603,7 +667,7 @@ class RedUsersLab153(cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3.1</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -796,6 +860,33 @@ class RedUsersLab153(cards.RedUsersLab152):
                     advanced.toggled.connect(obj.setVisible)
         advanced.setText("Расширенные настройки")
         proc.insertWidget(14, advanced)
+        self.focus_mode = QComboBox()
+        self.focus_mode.addItems(FILTERS)
+        self.focus_mode.setToolTip(
+            "Ctrl+E — включить или отключить усиление текущего кадра. Пробел на снимке — оригинал."
+        )
+        self.focus_power = QSlider(Qt.Orientation.Horizontal)
+        self.focus_power.setRange(0, 100)
+        self.focus_level = QLabel()
+        self.focus_button = self.button("Шов  ·  Ctrl+E", self.toggle_focus)
+        self.focus_button.setToolTip(
+            "Вернуть предыдущую обработку без дополнительного фильтра"
+        )
+        self.focus_mode.activated.connect(self.select_focus)
+        self.focus_power.valueChanged.connect(self.strength.setValue)
+        focus_row = QHBoxLayout()
+        focus_row.addWidget(self.focus_button)
+        focus_row.addWidget(self.focus_mode, 1)
+        proc.insertLayout(3, focus_row)
+        power = QHBoxLayout()
+        power.addWidget(QLabel("Усиление"))
+        power.addWidget(self.focus_power, 1)
+        power.addWidget(self.focus_level)
+        proc.insertLayout(4, power)
+        shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
+        shortcut.activated.connect(self.toggle_focus)
+        self.shortcuts.append(shortcut)
+        self.sync_focus()
         proc.setSpacing(5)
         self.statusBar().showMessage(
             "Ctrl+O   Открыть снимок      ·      Tab   Скрыть панели      ·      F11   Полный экран"
@@ -992,7 +1083,7 @@ class RedUsersLab153(cards.RedUsersLab152):
             widget.setEnabled(ready)
         for control, value in (
             (self.filter_mode, fr.get("gv_filter", 0) if ready else 0),
-            (self.strength, fr.get("gv_strength", 40) if ready else 40),
+            (self.strength, fr.get("gv_strength", 60) if ready else 60),
         ):
             control.blockSignals(True)
             if control is self.filter_mode:
@@ -1002,6 +1093,7 @@ class RedUsersLab153(cards.RedUsersLab152):
             control.blockSignals(False)
         self.amount.setText(f"{self.strength.value()} %")
         self.strength.setEnabled(self.filter_mode.currentIndex() > 0)
+        self.sync_focus()
         old = self.selector.currentData()
         self.selector.blockSignals(True)
         self.selector.clear()
@@ -1163,6 +1255,43 @@ class RedUsersLab153(cards.RedUsersLab152):
                 f"ΔGV  {number(delta)}    ·    Контраст  {text}\nCNR (A/B)  {display}"
             )
 
+    def sync_focus(self):
+        if not hasattr(self, "focus_mode"):
+            return
+        ready = self.raw is not None and self.current_record() is not None
+        mode = self.filter_mode.currentIndex()
+        self.focus_mode.setEnabled(ready)
+        self.focus_mode.setCurrentIndex(mode)
+        self.focus_power.blockSignals(True)
+        self.focus_power.setValue(self.strength.value())
+        self.focus_power.blockSignals(False)
+        self.focus_level.setText(f"{self.strength.value()} %")
+        self.focus_button.setText("Выкл · Ctrl+E" if mode else "Усилить · Ctrl+E")
+        self.focus_button.setEnabled(ready)
+        self.focus_power.setEnabled(ready and mode > 0)
+
+    def select_focus(self, mode):
+        if mode and not self.strength.value():
+            self.strength.setValue(60)
+        self.filter_mode.setCurrentIndex(mode)
+        self.view.setFocus()
+
+    def toggle_focus(self):
+        fr = self.current_record()
+        if self.raw is None or fr is None:
+            return
+        mode = fr.get("gv_last_mode", 4)
+        self.select_focus(
+            0
+            if self.filter_mode.currentIndex()
+            else (mode if mode in range(1, len(FILTERS)) else 4)
+        )
+
+    def apply_profile(self, name):
+        if name == "Оригинал" and hasattr(self, "filter_mode"):
+            self.filter_mode.setCurrentIndex(0)
+        super().apply_profile(name)
+
     def filter_changed(self, *args):
         fr = self.current_record()
         if self.raw is None or fr is None:
@@ -1171,6 +1300,9 @@ class RedUsersLab153(cards.RedUsersLab152):
         fr["gv_strength"] = self.strength.value()
         self.strength.setEnabled(bool(fr["gv_filter"]))
         self.amount.setText(f"{fr['gv_strength']} %")
+        if fr["gv_filter"]:
+            fr["gv_last_mode"] = fr["gv_filter"]
+        self.sync_focus()
         self.queue_render()
 
     def submit(self, function, arguments, success, failure=None, background=False):
@@ -1178,7 +1310,7 @@ class RedUsersLab153(cards.RedUsersLab152):
             fr = self.current_record() or {}
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
-            if mode in (1, 2, 3) and strength:
+            if mode in (1, 2, 3, 4, 5) and strength:
                 arguments = (mode, strength, *arguments)
                 function = render_filtered
         return super().submit(function, arguments, success, failure, background)
@@ -1189,7 +1321,7 @@ class RedUsersLab153(cards.RedUsersLab152):
         if self.raw is not None and fr and not self.space_held:
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
-            if mode in (1, 2, 3) and strength:
+            if mode in (1, 2, 3, 4, 5) and strength:
                 self.title_label.setText(
                     self.title_label.text() + f"  ·  {FILTERS[mode]} {strength}%"
                 )
