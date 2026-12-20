@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSlider,
+    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -39,7 +40,28 @@ COLORS = ("#47dfcf", "#ffbf69")
 CENTER = Qt.AlignmentFlag.AlignCenter
 
 
-def profile(raw, line):
+SIZES = ((20, 55), (55, 20), (15, 15))
+WIDTHS = (1, 11, 21)
+
+
+def snr_raw(raw, x, y, width, height):
+    """Diagnostic raw GV statistics. No detector response linearization."""
+    if (width, height) not in SIZES or not (
+        0 <= x <= raw.shape[1] - width and 0 <= y <= raw.shape[0] - height
+    ):
+        raise ValueError("Рамка выходит за границы кадра")
+    area = raw[y : y + height, x : x + width].astype(np.float64)
+    mean = float(area.mean())
+    sigma = float(area.std())
+    rows = area.T if width > height else area
+    spread = rows.std(axis=1)
+    median = (
+        float(np.median(rows.mean(axis=1) / spread)) if np.all(spread > 0) else None
+    )
+    return mean, sigma, mean / sigma if sigma > 0 else None, median
+
+
+def profile(raw, line, width=1):
     """Sample raw pixels using the same floor convention as the image cursor."""
     x, y, a, b = map(float, line)
     length = math.hypot(a - x, b - y)
@@ -49,7 +71,23 @@ def profile(raw, line):
     n = math.ceil(length) + 1
     xs = np.floor(np.linspace(x, a, n)).astype(np.intp)
     ys = np.floor(np.linspace(y, b, n)).astype(np.intp)
-    return np.linspace(0, length, n), xs, ys, raw[ys, xs].astype(np.float64)
+    if width not in WIDTHS:
+        raise ValueError("Недопустимая ширина полосы")
+    g = raw[ys, xs].astype(np.float64)
+    if width > 1:
+        counts = np.ones(n, dtype=int)
+        xx = np.linspace(x, a, n)
+        yy = np.linspace(y, b, n)
+        for k in range(-(width // 2), width // 2 + 1):
+            if k == 0:
+                continue
+            u = np.floor(xx - k * (b - y) / length).astype(np.intp)
+            v = np.floor(yy + k * (a - x) / length).astype(np.intp)
+            valid = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+            g[valid] += raw[v[valid], u[valid]]
+            counts += valid
+        g /= counts
+    return np.linspace(0, length, n), xs, ys, g
 
 
 def region_stats(raw, rect):
@@ -102,7 +140,7 @@ def number(v):
     return f"{v:.2f}".replace(".", ",") if v is not None else "—"
 
 
-def export_profile(path, data, scale, frame, index):
+def export_profile(path, data, scale, frame, index, width=1):
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Выберите расширение .csv")
@@ -116,7 +154,7 @@ def export_profile(path, data, scale, frame, index):
                 "Расстояние мм",
                 "X px",
                 "Y px",
-                "GV",
+                "GV" if width == 1 else f"Среднее GV, полоса {width} px",
             ]
         )
         for d, x, y, g in zip(*data):
@@ -138,17 +176,25 @@ class GVCanvas(cards.LineCanvas):
     marker = None
     picking = None
     cancelled = Signal()
+    snr_rect = None
+    placed = Signal(int, int)
 
     def mousePressEvent(self, event):
         if self.picking and event.button() == Qt.MouseButton.RightButton:
             self.cancelled.emit()
             event.accept()
             return
+        if self.picking == "SNR" and event.button() == Qt.MouseButton.LeftButton:
+            pt = self.map_raw(event.position())
+            if self.inside(pt):
+                self.placed.emit(int(pt.x()), int(pt.y()))
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self.image is None or not (self.regions or self.marker):
+        if self.image is None or not (self.regions or self.marker or self.snr_rect):
             return
         p = QPainter(self)
         try:
@@ -180,6 +226,23 @@ class GVCanvas(cards.LineCanvas):
                 p.fillRect(tag, QColor(color))
                 p.setPen(QColor("#09131a"))
                 p.drawText(tag, CENTER, name)
+            if self.snr_rect:
+                x, y, width, height, value = self.snr_rect
+                box = t.mapRect(QRectF(x, y, width, height))
+                p.setPen(QPen(QColor("#ffbc57"), 1.5))
+                p.drawRect(box)
+                label = "SNR GV  " + number(value)
+                size = p.fontMetrics().horizontalAdvance(label) + 16
+                tag = QRectF(
+                    max(0, min(self.width() - size, box.left())),
+                    box.bottom() + 5,
+                    size,
+                    24,
+                )
+                if tag.bottom() > self.height():
+                    tag.moveBottom(box.top() - 5)
+                p.fillRect(tag, QColor(11, 17, 25, 230))
+                p.drawText(tag, CENTER, label)
             if self.marker:
                 x, y = self.marker
                 pt = t.map(QPointF(x + 0.5, y + 0.5))
@@ -296,10 +359,45 @@ class Graph(QWidget):
             p.end()
 
 
+COMPACT_STYLE = """
+QWidget {background:#121820;color:#d4deea;font-family:"Segoe UI","DejaVu Sans";font-size:12px}
+QLabel {background:transparent}
+QLabel#caption {font-size:11px;color:#90a4bb;font-weight:600; padding:4px}
+QPushButton {background:#202a37;border:1px solid #2c3949;border-radius:6px;padding:5px 8px;min-height:18px}
+QPushButton::menu-indicator {subcontrol-position:right center;right:4px}
+QPushButton:has-menu {padding-right:17px}
+QPushButton:hover, QComboBox:hover {background:#2b3848;border:1px solid #53677d}
+QPushButton#primary {background:#bb3946;border:1px solid #d34b57;font-weight:600;color:white}
+QPushButton#primary:hover {background:#d74954}
+QPushButton:checked, QPushButton[active="true"] {background:#143e42;border:1px solid #297674;color:#80ebdb}
+QPushButton:disabled {background:#171f28;color:#6b8095;border-color:#26303c}
+QMenu {background:#1b2430;border:1px solid #39475a;padding:5px}
+QMenu::item {padding:8px 26px;border-radius:4px}
+QMenu::item:selected {background:#314354}
+QMenu::separator {height:1px;background:#374658;margin:4px}
+QComboBox, QSpinBox,QDoubleSpinBox,QLineEdit {background:#10151d;border:1px solid #334153;padding:5px;border-radius:5px}
+QComboBox#section {background:#243143;color:#f2f6fa;font-size:14px;font-weight:600;padding:8px}
+QComboBox QAbstractItemView {selection-background-color:#2b565e}
+QListWidget {background:#0d1219;border:1px solid #232e3b;border-radius:7px;padding:3px}
+QListWidget::item {padding:6px 4px;border-radius:4px}
+QListWidget::item:selected {background:#233e49;color:#e2fffa;border-left:3px solid #46c2b5}
+QListWidget::item:hover {background:#283849}
+QSlider::groove:horizontal {background:#344150;height:4px}
+QSlider::sub-page:horizontal {background:#4fb9b1}
+QSlider::handle:horizontal {background:#e5f1f3;border-radius:6px;width:12px;margin:-4px 0}
+QCheckBox::indicator:checked {background:#238a83;border:1px solid #72dfce}
+QSplitter::handle {background:#202a36}
+QTabWidget::pane {border:none}
+QStatusBar {background:#10151c;color:#8da2b8}
+"""
+
+
 class RedUsersLab153(cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RedUsersLab 1.5.3 · CNR · Industrial Digital Radiography")
+        self.setWindowTitle(
+            "RedUsersLab 1.5.3 · SNR / CNR · Industrial Digital Radiography"
+        )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
         self.gv_dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea)
@@ -322,6 +420,12 @@ class RedUsersLab153(cards.RedUsersLab152):
         self.axis = QComboBox()
         self.axis.addItems(["Y · профиль", "Y · весь кадр", "Y · от нуля"])
         self.axis.currentIndexChanged.connect(self.refresh_profile)
+        self.band = QComboBox()
+        self.band.addItems([f"Полоса {n} px" for n in WIDTHS])
+        self.band.setToolTip(
+            "Среднее поперёк линии. За границей кадра отсчёты пропускаются."
+        )
+        self.band.currentIndexChanged.connect(self.refresh_profile)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         for obj in [
@@ -330,10 +434,11 @@ class RedUsersLab153(cards.RedUsersLab152):
             self.csv_button,
             self.copy_button,
             self.axis,
+            self.band,
             self.summary,
         ]:
             row.addWidget(obj)
-        row.setStretch(5, 1)
+        row.setStretch(6, 1)
         self.graph = Graph()
         self.graph.setToolTip(
             "Значения исходных пикселей вдоль линии, без интерполяции. Равномерный шаг ≤ 1 px, один пиксель может встретиться повторно."
@@ -391,6 +496,43 @@ class RedUsersLab153(cards.RedUsersLab152):
             )
         )
         fl.addStretch()
+        self.snr_page = QWidget()
+        self.side.addTab(self.snr_page, "SNR")
+        options = QVBoxLayout(self.snr_page)
+        self.size_box = QComboBox()
+        self.size_box.addItems([f"{w} × {h} px" for w, h in SIZES])
+        self.choose_snr = self.button("Указать центр", self.start_snr)
+        self.row(
+            options,
+            self.size_box,
+            self.choose_snr,
+            self.button("Сброс", self.clear_snr),
+        )
+        self.sx = QSpinBox()
+        self.sy = QSpinBox()
+        self.row(
+            options,
+            QLabel("X₀"),
+            self.sx,
+            QLabel("Y₀"),
+            self.sy,
+            self.button("Замер", self.measure),
+        )
+        self.snr_info = self.label()
+        self.snr_info.setStyleSheet("background:#202d39;color:#ffcf76;padding:5px")
+        options.addWidget(self.snr_info)
+        options.addWidget(
+            self.label(
+                "X₀, Y₀ — левый верхний пиксель в исходном кадре, от 0. GV без линеаризации. Не для нормативной оценки."
+            )
+        )
+        options.addStretch()
+        self.view.placed.connect(self.place_snr)
+        self.size_box.currentIndexChanged.connect(self.size_changed)
+        for spin in (self.sx, self.sy):
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(self.measure)
+        self.side.currentChanged.connect(self.sync_snr)
         self.filter_mode.currentIndexChanged.connect(self.filter_changed)
         self.strength.valueChanged.connect(self.filter_changed)
         self.gv_button = QPushButton("Профиль GV  ·  Ctrl+G")
@@ -411,6 +553,371 @@ class RedUsersLab153(cards.RedUsersLab152):
         self.gv_dock.hide()
         self.sync_gv()
 
+        self.compact_ui()
+
+    def compact_ui(self):
+        from PySide6.QtWidgets import QMenu
+        from PySide6.QtGui import QIcon, QPixmap
+        from PySide6.QtSvg import QSvgRenderer
+
+        def icon(path, color="#c6d5e5"):
+            svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" stroke="{color}" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+            pix = QPixmap(36, 36)
+            pix.fill(Qt.GlobalColor.transparent)
+            with QPainter(pix) as painter:
+                QSvgRenderer(svg.encode()).render(painter)
+            pix.setDevicePixelRatio(2)
+            return QIcon(pix)
+
+        def group(title, entries):
+            btn = QPushButton(title)
+            menu = QMenu(btn)
+            btn.setMenu(menu)
+            for name, fn in entries:
+                if not name:
+                    menu.addSeparator()
+                else:
+                    menu.addAction(name).triggered.connect(
+                        lambda checked=False, f=fn: f()
+                    )
+            return btn
+
+        def take(layout):
+            widgets = []
+            while layout.count():
+                obj = layout.takeAt(0).widget()
+                if obj is not None:
+                    obj.hide()
+                    widgets.append(obj)
+            return widgets
+
+        def add(layout, *widgets):
+            for widget in widgets:
+                layout.addWidget(widget)
+                widget.show()
+
+        self.setStyleSheet(COMPACT_STYLE)
+        main = self.centralWidget().layout()
+        head = main.itemAt(0).layout()
+        bar = main.takeAt(1).layout()
+        buttons = take(bar)
+        logo = take(head)[0]
+        logo.setText(
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3</span>'
+        )
+        head.setSpacing(6)
+        head.setContentsMargins(5, 3, 5, 5)
+        opening = group(
+            "Открыть",
+            [
+                ("Снимки    Ctrl+O", self.open_files),
+                ("Папку", self.open_folder),
+                ("", None),
+                ("Запустить автоимпорт", self.start_watch),
+                ("Остановить автоимпорт", self.stop_watch),
+            ],
+        )
+        opening.setObjectName("primary")
+        opening.setIcon(icon("M2 19V5h7l3 3h9v3M2 19h17l3-8H5z", "#ffffff"))
+        archive_btn = buttons[0]
+        archive_btn.setIcon(icon("M3 4h18v5H3z M5 9v11h14V9 M10 13h4"))
+        self.cards_button.setText("Дефекты")
+        self.cards_button.setIcon(icon("M4 5h16v15H4z M8 10h8M8 15h5"))
+        self.gv_button.setText("Профиль GV")
+        self.gv_button.setIcon(icon("M2 12h5l3-8 4 16 3-8h5", "#5de0cc"))
+        for b, key in [
+            (archive_btn, "Ctrl+J"),
+            (self.cards_button, "Ctrl+K"),
+            (self.gv_button, "Ctrl+G"),
+        ]:
+            b.setStyleSheet("")
+            b.setToolTip(key)
+        view = group(
+            "Вид",
+            [
+                ("Вписать    F4", self.fit_view),
+                ("Масштаб 1:1", lambda: self.view.set_zoom(1)),
+                ("Лента экспозиций", self.toggle_strip),
+                ("Сравнение с оригиналом", self.toggle_compare),
+                ("", None),
+                ("Боковые панели    Tab", self.toggle_panels),
+                ("Полный экран    F11", self.fullscreen),
+            ],
+        )
+        vm = view.menu()
+        for name, obj in [
+            ("Сохранять масштаб", self.keep_view),
+            ("Плавное увеличение", self.smooth),
+            ("Лупа    L", self.lens),
+        ]:
+            obj.hide()
+            action = vm.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(obj.isChecked())
+            action.toggled.connect(obj.setChecked)
+            obj.toggled.connect(action.setChecked)
+        zoom = vm.addMenu("Увеличение лупы")
+        for factor in ("2", "4", "8", "16"):
+            zoom.addAction(factor + "×").triggered.connect(
+                lambda checked=False, f=factor: self.lens_factor.setCurrentText(f)
+            )
+        more = group(
+            "Ещё",
+            [
+                ("Анализ контраста    F3", self.analyze),
+                ("Диагностика    Ctrl+D", self.export_diagnostic),
+                ("", None),
+                ("Сохранить карточку    Ctrl+S", self.save_record),
+                ("Проект отчёта PDF    Ctrl+P", self.export_pdf),
+            ],
+        )
+        add(head, logo)
+        head.addSpacing(15)
+        add(head, opening, archive_btn, self.cards_button, self.gv_button)
+        head.addStretch()
+        add(head, view, more)
+        left = self.left_panel.layout()
+        left.setSpacing(6)
+        left.itemAt(0).widget().setText("СНИМКИ")
+        for j in (0, 2):
+            left.itemAt(j).widget().setObjectName("caption")
+        left.setStretch(1, 1)
+        left.setStretch(3, 4)
+        self.files.setMinimumHeight(43)
+        self.watch_status.setWordWrap(True)
+        self.watch_status.setStyleSheet("color:#8294a9;font-size:11px")
+        left.addWidget(self.watch_status)
+        self.watch_status.show()
+        self.source_info.hide()
+        details = QPushButton("Параметры снимка")
+        details.clicked.connect(
+            lambda: self.info_message(self.source_info.text() or "Откройте снимок")
+        )
+        left.insertWidget(left.indexOf(self.source_info), details)
+        nav = left.itemAt(4).layout()
+        for j, path in enumerate(("M15 5l-7 7 7 7", "M9 5l7 7-7 7")):
+            b = nav.itemAt(j).widget()
+            b.setIcon(icon(path))
+            b.setText("")
+            b.setFixedWidth(33)
+            b.setToolTip(("Предыдущая", "Следующая")[j] + " экспозиция")
+        nav.itemAt(2).widget().setText("К непросмотр.")
+        center = self.compare_splitter.parentWidget().layout()
+        tools = center.itemAt(3).layout()
+        old = take(tools)
+        take(center.takeAt(4).layout())
+        self.pointer_buttons = dict(zip(("pan", "line", "roi", "annotation"), old[:4]))
+        for btn, path in zip(
+            old[:4],
+            (
+                "M12 2v20M2 12h20M9 5l3-3 3 3M5 9l-3 3 3 3M19 9l3 3-3 3M9 19l3 3 3-3",
+                "M3 16L16 3l5 5L8 21z M7 12l3 3M11 8l2 2M15 4l3 3",
+                "M3 9V4h5M16 4h5v5M3 15v5h5M16 20h5v-5",
+                "M3 4h12l6 6-11 11-7-7zM8 9h1",
+            ),
+        ):
+            btn.setIcon(icon(path))
+        old[0].setText("Рука")
+        orientation = group(
+            "Поворот",
+            [
+                ("Влево на 90°", lambda: self.rotate(-90)),
+                ("Вправо на 90°", lambda: self.rotate(90)),
+                ("Отразить по вертикали", lambda: self.flip("flip_v")),
+                ("Отразить по горизонтали", lambda: self.flip("flip_h")),
+                ("Сброс ориентации", self.reset_orientation),
+            ],
+        )
+        tools.setSpacing(4)
+        tools.addStretch()
+        add(tools, *old[:4], self.line_button, orientation)
+        tools.addStretch()
+        self.tool("pan")
+        self.cursor_label.setStyleSheet("color:#98afc4;padding:5px")
+        self.title_label.setStyleSheet(
+            "color:#c7d4e4;font-weight:600;padding:7px;background:#171e28"
+        )
+        self.tabs.tabBar().hide()
+        self.section = QComboBox()
+        self.section.setObjectName("section")
+        self.section.addItems([self.tabs.tabText(i) for i in range(self.tabs.count())])
+        self.section.currentIndexChanged.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.section.setCurrentIndex)
+        self.section.setCurrentIndex(self.tabs.currentIndex())
+        self.inspector = QWidget()
+        panel = QVBoxLayout(self.inspector)
+        panel.setContentsMargins(4, 4, 4, 4)
+        panel.addWidget(self.section)
+        self.splitter.replaceWidget(2, self.inspector)
+        panel.addWidget(self.tabs)
+        self.tabs.show()
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setSizes([206, 1040, 294])
+        for i in range(3):
+            self.splitter.setStretchFactor(i, int(i == 1))
+        proc = self.tabs.widget(0).widget().layout()
+        grid = proc.takeAt(1).layout()
+        take(grid)
+        presets = group(
+            "Все профили",
+            [(n, lambda key=n: self.apply_profile(key)) for n in dv.PROFILES],
+        )
+        quick = QHBoxLayout()
+        quick.setSpacing(4)
+        for key in ("Оригинал", "PRO"):
+            quick.addWidget(self.button(key, lambda n=key: self.apply_profile(n)))
+        quick.addWidget(presets)
+        proc.insertLayout(1, quick)
+        proc.insertWidget(0, QLabel("Режим обработки"))
+        advanced = QPushButton("Тонкая настройка")
+        advanced.setCheckable(True)
+        for i in range(5, 10):
+            slider, spin = list(self.controls.values())[i]
+            for obj in (proc.itemAt(4 + 2 * i).widget(), slider, spin):
+                obj.hide()
+                advanced.toggled.connect(obj.setVisible)
+        for i in range(24, proc.count()):
+            item = proc.itemAt(i)
+            extras = (
+                [item.widget()]
+                if item.widget()
+                else (
+                    [
+                        item.layout().itemAt(j).widget()
+                        for j in range(item.layout().count())
+                    ]
+                    if item.layout()
+                    else []
+                )
+            )
+            for obj in extras:
+                if obj:
+                    obj.hide()
+                    advanced.toggled.connect(obj.setVisible)
+        advanced.setText("Расширенные настройки")
+        proc.insertWidget(14, advanced)
+        proc.setSpacing(5)
+        self.statusBar().showMessage(
+            "Ctrl+O   Открыть снимок      ·      Tab   Скрыть панели      ·      F11   Полный экран"
+        )
+
+    def toggle_panels(self):
+        visible = self.left_panel.isHidden()
+        self.left_panel.setVisible(visible)
+        self.tabs.setVisible(visible)
+        self.inspector.setVisible(visible)
+
+    def populate_lines(self, menu, hit):
+        super().populate_lines(menu, hit)
+        if hit is None:
+            return
+        token = self.frame_token
+
+        def choose(index):
+            if token != self.frame_token:
+                return
+            self.gv_dock.show()
+            self.selector.setCurrentIndex(hit)
+            self.band.setCurrentIndex(index)
+
+        menu.addSeparator()
+        for i, width in enumerate(WIDTHS):
+            action = menu.addAction(f"Профиль GV · {width} px")
+            action.triggered.connect(lambda checked=False, j=i: choose(j))
+
+    def start_snr(self):
+        if self.raw is None:
+            return
+        self.tool("roi")
+        self.view.picking = "SNR"
+        self.choose_snr.setText("Щёлкните…")
+        self.statusBar().showMessage(
+            "Щёлкните по центру области SNR. Правая кнопка отменяет выбор."
+        )
+
+    def set_xy(self, x, y):
+        w, h = SIZES[self.size_box.currentIndex()]
+        for spin, value, limit in (
+            (self.sx, x, self.raw.shape[1] - w),
+            (self.sy, y, self.raw.shape[0] - h),
+        ):
+            spin.blockSignals(True)
+            spin.setRange(0, max(0, limit))
+            spin.setValue(value)
+            spin.blockSignals(False)
+
+    def size_changed(self, *args):
+        if self.raw is None:
+            return
+        old = self.view.snr_rect
+        if old:
+            self.place_snr(old[0] + old[2] // 2, old[1] + old[3] // 2)
+        else:
+            self.set_xy(self.sx.value(), self.sy.value())
+
+    def place_snr(self, x, y):
+        if self.raw is None:
+            return
+        w, h = SIZES[self.size_box.currentIndex()]
+        self.set_xy(x - w // 2, y - h // 2)
+        self.measure()
+
+    def measure(self, *args):
+        if self.raw is None:
+            return
+        self.cancel_pick()
+        fr = self.current_record()
+        x, y = self.sx.value(), self.sy.value()
+        w, h = SIZES[self.size_box.currentIndex()]
+        if w > self.raw.shape[1] or h > self.raw.shape[0]:
+            self.view.snr_rect = None
+            self.view.update()
+            self.snr_info.setText("Кадр меньше выбранного окна")
+            return
+        fr["gv_snr"] = [x, y, w, h]
+        self.mark_dirty()
+        self.sync_snr()
+
+    def clear_snr(self):
+        self.cancel_pick()
+        fr = self.current_record()
+        if fr is not None:
+            fr.pop("gv_snr", None)
+            self.mark_dirty()
+        self.sync_snr()
+
+    def sync_snr(self, *args):
+        self.view.snr_rect = None
+        self.view.update()
+        self.snr_info.setText("Выберите размер и укажите центр или координаты.")
+        if (
+            self.raw is None
+            or not self.gv_dock.isVisible()
+            or self.side.currentWidget() != self.snr_page
+        ):
+            return
+        rect = self.current_record().get("gv_snr")
+        if not rect:
+            self.set_xy(0, 0)
+            return
+        x, y, w, h = rect
+        try:
+            m, s, r, med = snr_raw(self.raw, x, y, w, h)
+        except ValueError as exc:
+            self.snr_info.setText(str(exc))
+            return
+        self.size_box.blockSignals(True)
+        self.size_box.setCurrentIndex(SIZES.index((w, h)))
+        self.size_box.blockSignals(False)
+        self.set_xy(x, y)
+        self.view.snr_rect = (x, y, w, h, r)
+        self.snr_info.setText(
+            f"GV {number(m)}    σ {number(s)}\nSNR GV {number(r)}    Медиана по линиям {number(med)}"
+        )
+        self.snr_info.setToolTip(
+            "Среднее / σ по всем пикселям и медиана отношений по короткой стороне. σ с делителем N. При нулевой σ показано тире."
+        )
+
     def visibility(self, visible):
         self.gv_button.setChecked(visible)
         if not visible:
@@ -423,7 +930,14 @@ class RedUsersLab153(cards.RedUsersLab152):
 
     def tool(self, name):
         self.view.picking = None
+        if hasattr(self, "choose_snr"):
+            self.choose_snr.setText("Указать центр")
         super().tool(name)
+        for key, btn in getattr(self, "pointer_buttons", {}).items():
+            btn.setProperty("active", name == key)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.update()
         if hasattr(self, "a_button"):
             self.a_button.setText("A · Объект")
             self.b_button.setText("B · Фон")
@@ -500,6 +1014,7 @@ class RedUsersLab153(cards.RedUsersLab152):
             )
             self.selector.setCurrentIndex(idx)
         self.selector.blockSignals(False)
+        self.sync_snr()
         self.refresh_profile()
         self.refresh_regions()
 
@@ -517,7 +1032,9 @@ class RedUsersLab153(cards.RedUsersLab152):
         if self.raw is None or self.selector.currentIndex() < 0:
             return
         try:
-            data = profile(self.raw, self.selector.currentData())
+            data = profile(
+                self.raw, self.selector.currentData(), WIDTHS[self.band.currentIndex()]
+            )
         except ValueError as exc:
             self.summary.setText(str(exc))
             return
@@ -561,6 +1078,9 @@ class RedUsersLab153(cards.RedUsersLab152):
             return
         scale = self.graph.scale
         rows = ["Экспозиция\tЛиния\tПуть px\tПуть мм\tX px\tY px\tGV"]
+        width = WIDTHS[self.band.currentIndex()]
+        if width > 1:
+            rows[0] = rows[0][:-2] + f"Среднее GV, полоса {width} px"
         for d, x, y, g in zip(*self.graph.data):
             values = (
                 self.index + 1,
@@ -591,7 +1111,14 @@ class RedUsersLab153(cards.RedUsersLab152):
             return
         try:
             dv.verify_source(self.path, self.stamp)
-            export_profile(dest, self.graph.data, self.graph.scale, self.index + 1, i)
+            export_profile(
+                dest,
+                self.graph.data,
+                self.graph.scale,
+                self.index + 1,
+                i,
+                WIDTHS[self.band.currentIndex()],
+            )
             self.statusBar().showMessage("Профиль GV сохранён", 3000)
         except FileExistsError:
             self.error("Файл существует. Выберите новое имя.")
