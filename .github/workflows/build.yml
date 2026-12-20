@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.3.4 Windows x64
+name: Build RedUsersLab 1.5.3.6 Windows x64
 on:
   workflow_dispatch:
   push:
@@ -68,6 +68,20 @@ jobs:
           np.testing.assert_array_equal(m.T,wt.mask(raw.T.shape,(True,edited[1]),1.))
           for mode in (1,2,3):
               assert len(wt.screen(raw,"MONOCHROME1",edited,1.,mode))<=24
+          band=[(np.arange(320),np.full(320,90.),65.)]
+          base=np.full((180,320),10000,np.uint16)
+          sample=base.copy()
+          sample[87:94,64:71]=12500
+          sample[45:49,120:194]=12700
+          sample[89:93,210:285]=12700
+          sample[5:10,200:205]=14000
+          assert not wt.screen(base,'MONOCHROME1',(False,band),1,1)
+          for mode,x0,y0 in ((1,67,90),(2,150,46),(3,245,90)):
+              for vertical in [False,True]:
+                  a,photo,x,y=(65535-sample.T,'MONOCHROME2',y0,x0) if vertical else (sample,'MONOCHROME1',x0,y0)
+                  hits=wt.screen(a,photo,(vertical,band),1,mode)
+                  assert any(l<=x<l+w and t<=y<t+h for l,t,w,h in hits),(mode,hits)
+                  assert not any((l if vertical else t)<=7 for l,t,_,_ in hits)
           print("Weld region checks passed.")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -435,11 +449,13 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.3.4 | Industrial Digital Radiography
+          RedUsersLab 1.5.3.6 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
           Manual boundaries are stored per exposure. Pink marks are unverified candidates.
+          Orange boxes outline edge signals. Blue boxes show central signals.
+          Search sensitivity changes the number of candidates. Review all exposures manually.
           Ctrl+W toggles approximate weld search bands. Verify each overlay manually.
           Ctrl+Shift+W zooms to detected bands. F4 fits the entire frame.
           Ctrl+G opens raw GV profiles, A/B contrast and display filters.
@@ -468,7 +484,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.3.4-Windows-x64
+          name: RedUsersLab-1.5.3.6-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
