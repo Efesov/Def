@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
 )
 
-VERSION = "1.5.4.8"
+VERSION = "1.5.4.9"
 DIGEST = "7e7c7f5c202a51b6f956aeb498bec1daf3189d0117a6422b4aab58f87b008749"
 
 
@@ -482,23 +482,28 @@ def generate_many(src, folder, rows, progress=None):
             dest = Path(tempfile.mkdtemp(prefix=prefix + "_", dir=folder))
             for i, (c, plan) in enumerate(zip(rows, plans)):
                 stem = c[18].replace("/", "-")
+                complete = False
                 try:
                     files = export_one(excel, blank, plan, root, stem)
                     for f in files:
                         with (dest / f.name).open("xb") as target:
                             target.write(f.read_bytes())
+                    complete = True
+                    remember_pair(c, dest, stem)
                     if progress is not None:
                         progress[0] = i + 1
                 except Exception as exc:
-                    for ext in (".pdf", ".xlsb"):
+                    for ext in (() if complete else (".pdf", ".xlsb")):
                         with suppress(OSError):
                             (dest / (stem + ext)).unlink(missing_ok=True)
                     import traceback
                     with suppress(OSError):
                         (dest / "RK-error.txt").write_text(
-                            f"RK3 · {stem} · {i}/{len(rows)}\n" + traceback.format_exc(),
+                            f"REPORT · {stem} · {i}/{len(rows)}\n" + traceback.format_exc(),
                             encoding="utf-8-sig",
                         )
+                    if complete:
+                        raise RuntimeError(f"{stem} — файлы сохранены, ошибка реестра {exc}. Папка {dest}") from exc
                     raise RuntimeError(
                         f"{stem} — {exc}. Готово {i} из {len(rows)}. Папка {dest}"
                     ) from exc
@@ -511,10 +516,195 @@ def generate_many(src, folder, rows, progress=None):
             pythoncom.CoUninitialize()
 
 
+def registry_path():
+    root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+    if not root:
+        raise OSError("Недоступна папка данных пользователя")
+    Path(root).mkdir(parents=True, exist_ok=True)
+    return Path(root) / "reports.sqlite3"
+
+
+def registry(sql, args=()):
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(str(registry_path()), timeout=5)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("""CREATE TABLE IF NOT EXISTS reports (
+            id INTEGER PRIMARY KEY, created TEXT, number TEXT, key TEXT,
+            line TEXT, joint TEXT, decision TEXT, pdf TEXT UNIQUE, xlsb TEXT)""")
+        db.execute("CREATE INDEX IF NOT EXISTS reports_key ON reports(key)")
+        return db.execute(sql, args).fetchall()
+
+
+def report_id(value):
+    text = value.upper().strip().translate(str.maketrans("ТПИРК–—/", "TPIPK---"))
+    match = re.fullmatch(r"TPI[-_]?PK[-_]?([0-9]+)", re.sub(r"\s+", "", text))
+    return "TPI-PK-" + match[1] if match else text
+
+
+def repeated(rows):
+    existing = {r[0] for r in registry("SELECT DISTINCT key FROM reports")}
+    return [c[18] for c in rows if report_id(c[18]) in existing]
+
+
+def remember_pair(c, dest, stem):
+    pdf, xlsb = (dest / (stem + ext) for ext in (".pdf", ".xlsb"))
+    if not pdf.stat().st_size or not xlsb.stat().st_size:
+        raise OSError("Не удалось проверить сохранённые файлы")
+    registry("""INSERT INTO reports(created,number,key,line,joint,decision,pdf,xlsb)
+                VALUES (?,?,?,?,?,?,?,?)""",
+             (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), c[18], report_id(c[18]),
+              c[5], c[9], c[17], str(pdf.absolute()), str(xlsb.absolute())))
+
+
+class ReportHistory(QDialog):
+    def __init__(self, parent, folder=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QLineEdit, QSplitter, QWidget, QListWidget
+        self.setWindowTitle("RedUsersLab   /   Реестр заключений")
+        self.resize(1250, 770)
+        layout = QVBoxLayout(self)
+        top = QHBoxLayout()
+        layout.addLayout(top)
+        title = QLabel("Реестр заключений")
+        title.setStyleSheet("font-size:19px;font-weight:bold;color:#6ce4d0")
+        top.addWidget(title)
+        top.addStretch()
+        self.count = QLabel()
+        top.addWidget(self.count)
+        splitter = QSplitter()
+        layout.addWidget(splitter, 1)
+        left = QWidget()
+        box = QVBoxLayout(left)
+        box.setContentsMargins(0, 0, 5, 0)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Номер, линия, стык, дата, решение…")
+        box.addWidget(self.search)
+        self.recent = QCheckBox("Только текущая партия")
+        self.recent.setVisible(folder is not None)
+        self.recent.setChecked(folder is not None)
+        box.addWidget(self.recent)
+        self.items = QListWidget()
+        self.items.setStyleSheet("QListWidget::item{padding:9px} QListWidget::item:selected{background:#14665e}")
+        box.addWidget(self.items, 1)
+        splitter.addWidget(left)
+        right = QWidget()
+        panel = QVBoxLayout(right)
+        panel.setContentsMargins(5, 0, 0, 0)
+        self.caption = QLabel()
+        self.caption.setTextFormat(Qt.TextFormat.PlainText)
+        self.caption.setWordWrap(True)
+        panel.addWidget(self.caption)
+        self.doc = self.viewer = None
+        try:
+            from PySide6.QtPdf import QPdfDocument
+            from PySide6.QtPdfWidgets import QPdfView
+        except ImportError:
+            panel.addWidget(QLabel("Просмотр Qt PDF недоступен. Используйте кнопку «Открыть PDF»."), 1)
+        else:
+            self.doc = QPdfDocument(self)
+            self.viewer = QPdfView()
+            self.viewer.setDocument(self.doc)
+            self.viewer.setPageMode(QPdfView.PageMode.MultiPage)
+            self.viewer.setZoomMode(QPdfView.ZoomMode.FitToWidth)
+            panel.addWidget(self.viewer, 1)
+        splitter.addWidget(right)
+        splitter.setSizes([325, 925])
+        bar = QHBoxLayout()
+        panel.addLayout(bar)
+        self.buttons = []
+        for label, kind in (("Открыть PDF","pdf"), ("Папка","folder")):
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, k=kind: self.open_path(k))
+            bar.addWidget(button)
+            self.buttons.append(button)
+        if self.viewer is not None:
+            for label, mode in (("Вписать", QPdfView.ZoomMode.FitInView),
+                                ("По ширине", QPdfView.ZoomMode.FitToWidth)):
+                button = QPushButton(label)
+                button.clicked.connect(lambda checked=False, m=mode: self.viewer.setZoomMode(m))
+                bar.addWidget(button)
+        bar.addStretch()
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.accept)
+        bar.addWidget(close)
+        self.folder = Path(folder).absolute() if folder else None
+        self.rows = registry("SELECT * FROM reports ORDER BY id DESC")
+        self.search.textChanged.connect(self.refresh)
+        self.recent.toggled.connect(self.refresh)
+        self.items.currentRowChanged.connect(self.select)
+        self.refresh()
+
+    def refresh(self, *args):
+        words = self.search.text().casefold().split()
+        self.items.blockSignals(True)
+        self.items.clear()
+        self.matches = []
+        for row in self.rows:
+            if self.recent.isChecked() and Path(row["pdf"]).parent != self.folder:
+                continue
+            label = ("{number}   ·   {joint}\n{line}   ·   {decision}\n{created}").format(**dict(row))
+            if all(word in label.casefold() for word in words):
+                self.matches.append(row)
+                self.items.addItem(label)
+        self.items.blockSignals(False)
+        self.count.setText(f"Показано {len(self.matches)} из {len(self.rows)}")
+        if self.matches:
+            self.items.setCurrentRow(0)
+        else:
+            self.select(-1)
+
+    def select(self, index):
+        if self.doc is not None:
+            self.doc.close()
+        self.path = None
+        for button in self.buttons:
+            button.setEnabled(False)
+        if index < 0:
+            self.caption.setText("Нет совпадений" if self.rows else "Здесь появятся заключения, созданные в REPORT.")
+            return
+        row = self.matches[index]
+        self.path = Path(row["pdf"])
+        text = f"{row['number']}    /    {row['line']}    /    {row['joint']}    ·    {row['created']}"
+        self.caption.setToolTip(str(self.path))
+        self.buttons[1].setEnabled(self.path.parent.is_dir())
+        if not self.path.is_file():
+            text += "\nPDF перемещён или недоступен"
+        else:
+            self.buttons[0].setEnabled(True)
+            if self.doc is not None:
+                self.doc.load(str(self.path))
+                if self.doc.pageCount() == 0:
+                    text += "\nНе удалось прочитать PDF"
+        if not Path(row["xlsb"]).is_file():
+            text += "\nXLSB перемещён или недоступен"
+        self.caption.setText(text)
+
+    def open_path(self, kind):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        if self.path is None:
+            return
+        target = self.path if kind == "pdf" else self.path.parent
+        if not target.exists() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            QMessageBox.warning(self, "REPORT", "Не удалось открыть " + str(target))
+
+    def done(self, result):
+        if self.doc is not None:
+            self.doc.close()
+        super().done(result)
+
+
+def show_history(parent, folder=None):
+    dialog = ReportHistory(parent, folder)
+    dialog.exec()
+    dialog.deleteLater()
+
+
 class Dialog(QDialog):
     def __init__(self, parent, row, c):
         super().__init__(parent)
-        self.setWindowTitle("RedUsersLab   /   Макрос РК · RK3")
+        self.setWindowTitle("RedUsersLab   /   Макрос РК · REPORT")
         self.setMinimumWidth(550)
         self.job = None
         self.c = c
@@ -606,7 +796,7 @@ class Dialog(QDialog):
         line(
             "Excel работает в фоне. Проверьте техкарту, условия контроля, распределение индикаций, решение и реквизиты до подписания."
         )
-        self.info = line("RK3 · Для экспорта требуется настольный Microsoft Excel.")
+        self.info = line("REPORT · Для экспорта требуется настольный Microsoft Excel.")
         self.pick = QPushButton("Изменить папку сохранения")
         self.pick.clicked.connect(self.pick_folder)
         self.layout_main.addWidget(self.pick)
@@ -659,6 +849,20 @@ class Dialog(QDialog):
             if sys.platform != "win32":
                 self.info.setText("Требуется Windows с Microsoft Excel.")
                 return
+            duplicates = repeated(rows)
+            if duplicates:
+                names = ", ".join(duplicates[:8])
+                if len(duplicates) > 8:
+                    names += f" и ещё {len(duplicates)-8}"
+                if QMessageBox.question(
+                    self, "Повторный экспорт",
+                    f"В реестре уже есть {len(duplicates)} из {len(rows)}.\n{names}\n"
+                    "Сохранить всю выбранную партию в новой папке? Старые файлы сохранятся.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                ) != QMessageBox.StandardButton.Yes:
+                    self.info.setText("Экспорт отменён. Можно изменить выбор.")
+                    return
             src = template(self)
             if not src:
                 return
@@ -702,8 +906,9 @@ class Dialog(QDialog):
         self.info.setText(f"Готово {len(self.sent)} заключений. {dest}")
         self.start.setText("Сформировать ещё раз")
         try:
-            os.startfile(str(dest))
-        except OSError:
+            show_history(self, dest)
+        except Exception as exc:
+            self.info.setText(f"Файлы сохранены в {dest}. Ошибка просмотра — {exc}")
             return
         self.accept()
 
