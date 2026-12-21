@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.5 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.4.6 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import hashlib
@@ -47,7 +47,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.5"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.6"
 FILTERS = [
     "Без усиления",
     "Локальный контраст",
@@ -1214,7 +1214,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.4.5 · VISION · Industrial Digital Radiography"
+            "RedUsersLab 1.5.4.6 · VISION · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1434,15 +1434,15 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.5 VISION</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.6 VISION</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
         opening = group(
             "Открыть",
             [
-                ("Снимки    Ctrl+O", self.open_files),
-                ("Папку", self.open_folder),
+                ("Файлы DCM    Ctrl+O", self.open_files),
+                ("Папки DCM и подпапки", self.open_folder),
                 ("", None),
                 ("Запустить автоимпорт", self.start_watch),
                 ("Остановить автоимпорт", self.stop_watch),
