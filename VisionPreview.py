@@ -176,6 +176,10 @@ def _predict(a):
 def ai_vision(raw, photo, base, strength=.65, negative=False):
     """D applies a bounded learned correction to the original (A) display."""
     out = vision_pro(raw, photo, base, strength, negative, clarity=False)
+    return _apply_ai(out, raw, photo, strength, negative)
+
+
+def _apply_ai(out, raw, photo, strength, negative):
     if strength <= 0 or raw.min() == raw.max():
         return out
     amount = 16.0 * min(1.0, float(strength)/.65)
@@ -302,3 +306,35 @@ _MODEL = (
     'CLkBvT+TzLziCzm6WGdkPWfC8z7J2au+BnQSPs9kYj3OWES+uiQIvvlNab4XIOG9Xl+JPtKHD78qvya/ictWvZRjw74p1t89'
     'r36tvacKJj7G2Jo8'
 )
+
+
+def hybrid_layers(raw, photo, base, overview, strength=.65, negative=False):
+    # Reuse A to produce D exactly as in ai_vision. Only work on display copies.
+    a = vision_pro(raw, photo, base, strength, negative, clarity=False)
+    d = _apply_ai(a.copy(), raw, photo, strength, negative)
+    fine = cv2.subtract(d, a, dtype=cv2.CV_16S).astype(np.int8)
+    # Match the preview: sigma 9, radius 36, half-sample symmetric padding.
+    kernel = cv2.getGaussianKernel(73, 9.0, cv2.CV_64F)
+    broad = np.empty(a.shape, np.float32)
+    for y in range(0, len(a), 256):
+        start, stop = max(0, y-36), min(len(a), y+292)
+        block = cv2.subtract(overview[start:stop], a[start:stop], dtype=cv2.CV_32F)
+        vertical = cv2.filter2D(block, cv2.CV_64F, kernel,
+                                borderType=cv2.BORDER_REFLECT).astype(np.float32)
+        broad[y:y+256] = cv2.filter2D(vertical[y-start:y-start+256], cv2.CV_64F,
+                                      kernel.T, borderType=cv2.BORDER_REFLECT)
+    return a, broad, fine
+
+
+def mix_hybrid(layers, long_gain=120, fine_gain=125):
+    a, broad, fine = layers
+    out = np.empty_like(a)
+    for start in range(0, len(a), 256):
+        rows = slice(start, start+256)
+        work = broad[rows].astype(np.float64)
+        work *= long_gain / 100.0
+        work += a[rows]
+        work += (fine_gain / 100.0) * fine[rows]
+        np.rint(work, out=work)
+        out[rows] = np.clip(work, 0, 255)
+    return out
