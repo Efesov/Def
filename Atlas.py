@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.5 · © Алексей Ефесов. Offline archive tools."""
+"""RedUsersLab 1.5.4.8 · © Алексей Ефесов. Offline archive tools."""
 
 import hashlib
 import json
@@ -38,7 +38,7 @@ import DefectVision as dv
 import DefectCards
 import VisionPreview
 
-VERSION = "1.5.4.5"
+VERSION = "1.5.4.8"
 ACCENT = "#60e1c0"
 STYLE = """
 QDialog {background:#0d141e}
@@ -528,6 +528,12 @@ def pack(folder, rows, deep, save_raw, stop, progress):
     totals["issues"] = len({r["path"] for r in rows if not r["exposure"]})
     log = root / ("index_" + uuid4().hex[:10] + ".jsonl")
     tmp = log.with_suffix(".partial")
+    status_file = log.with_suffix(".progress.json")
+    preview_hashes = set()
+    def publish(done):
+        state = dict(version=VERSION, processed=done, selected=len(frames),
+                     totals=dict(totals), partial=tmp.name, sha256_enabled=deep)
+        atom(status_file, json.dumps(state, ensure_ascii=False, indent=2).encode())
     classes = Counter()
     examples = Counter()
     files = {r["path"]: r for r in frames}
@@ -544,7 +550,11 @@ def pack(folder, rows, deep, save_raw, stop, progress):
         tmp.open("w", encoding="utf-8") as out,
     ):
         db.execute("create table if not exists files(id text primary key, digest text)")
+        publish(0)
         for i, r in enumerate(frames):
+            if i and (i % 100 == 0 or stop.is_set()):
+                out.flush()
+                publish(i)
             checkpoint(stop)
             progress[:] = [i, len(frames), totals["resumed"], totals["samples"]]
             path = r["path"]
@@ -552,6 +562,7 @@ def pack(folder, rows, deep, save_raw, stop, progress):
             try:
                 dv.verify_source(path, r["stamp"])
                 if last != path:
+                    last = None
                     sid = hashlib.sha256(
                         json.dumps([path, *r["stamp"]]).encode()
                     ).hexdigest()
@@ -585,7 +596,9 @@ def pack(folder, rows, deep, save_raw, stop, progress):
                 stem = f"{identity}_{exp:04}"
                 thumb = "thumbs/" + stem + ".jpg"
                 dest = root / thumb
-                if dest.exists() and dest.stat().st_size > 0:
+                jpeg = dest.read_bytes() if dest.is_file() else b""
+                if (jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")
+                    and cv2.imdecode(np.frombuffer(jpeg, np.uint8), 0) is not None):
                     totals["resumed"] += 1
                 else:
                     raw = dv.read_checked_frame(path, r["stamp"], f)
@@ -605,7 +618,9 @@ def pack(folder, rows, deep, save_raw, stop, progress):
                     )
                     if not ok:
                         raise ValueError("Ошибка JPEG")
-                    atom(dest, encoded.tobytes())
+                    jpeg = encoded.tobytes()
+                    atom(dest, jpeg)
+                preview_hash = hashlib.sha256(jpeg).hexdigest()
                 entries = []
                 for item in by[path, exp]:
                     checkpoint(stop)
@@ -653,6 +668,7 @@ def pack(folder, rows, deep, save_raw, stop, progress):
                     shape=[f["height"], f["width"]],
                     photo=f["photo"],
                     preview=thumb,
+                    preview_sha256=preview_hash,
                     journal_result=r["result"],
                     journal_U_file_level=r.get("journal", ""),
                     labels=entries,
@@ -669,6 +685,9 @@ def pack(folder, rows, deep, save_raw, stop, progress):
                                 else "other"
                             )
                         ] += 1
+                if preview_hash in preview_hashes:
+                    totals["repeated_previews"] += 1
+                preview_hashes.add(preview_hash)
                 totals["frames"] += 1
                 totals["samples"] += len(entries)
             except InterruptedError:
@@ -686,6 +705,8 @@ def pack(folder, rows, deep, save_raw, stop, progress):
                 payload = dict(error=str(exc), name=r["name"], exposure=exp)
                 totals["errors"] += 1
             out.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        out.flush()
+        publish(len(frames))
         checkpoint(stop)
     tmp.replace(log)
     report = dict(
@@ -707,6 +728,7 @@ def pack(folder, rows, deep, save_raw, stop, progress):
         log.with_suffix(".summary.json"),
         json.dumps(report, indent=2, ensure_ascii=False).encode(),
     )
+    status_file.unlink(missing_ok=True)
     return log, totals
 
 
@@ -868,6 +890,7 @@ class Collector(Page):
         self.bar.setValue(100)
         self.summary.setText(
             f"Кадры {t['frames']}   •   Из кэша {t['resumed']}   •   Метки {t['samples']}   •   Ошибки {t['errors']+t['issues']}"
+            + f"   •   Повторы JPEG {t['repeated_previews']}"
             + (
                 f"   •   Копии DCM {t['duplicate_files']}"
                 if self.deep.isChecked()
