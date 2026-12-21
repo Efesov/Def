@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.3.7 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.4.0 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import hashlib
@@ -37,13 +37,15 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from PySide6.QtWidgets import QMessageBox
+import VisionPreview
 import WeldRegion
 import WeldTools
 import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.3.7"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.0"
 FILTERS = [
     "Без усиления",
     "Локальный контраст",
@@ -51,6 +53,7 @@ FILTERS = [
     "Снижение шума",
     "Шов · обзор",
     "Шов · детали",
+    "VISION",
 ]
 COLORS = ("#47dfcf", "#ffbf69")
 CENTER = Qt.AlignmentFlag.AlignCenter
@@ -204,6 +207,8 @@ def weld_view(raw, photo, limits, settings, base, mode, strength):
 
 def render_filtered(mode, strength, *args):
     base = dv.process_image(*args)
+    if mode == 6 and strength:
+        return VisionPreview.vision_preview(args[0], args[1], base, strength / 100.0)
     if mode in (4, 5):
         return weld_view(*args[:4], base, mode, strength)
     return enhance(base, mode, strength)
@@ -344,6 +349,21 @@ def export_file(target, source, stamp, frames, rows):
     return len(rows)
 
 
+def gap_value(line, scale):
+    pixels = math.dist(line[:2], line[2:])
+    value = pixels * scale
+    if not (pixels > 0 and scale > 0 and math.isfinite(value)):
+        return None
+    return dict(line=list(line), scale=scale, pixels=pixels, mm=value,
+                range_mm=[1.5, 3.0], within_range=1.5 <= value <= 3.0,
+                saved_utc=datetime.now(timezone.utc).isoformat())
+
+def gap_text(gap):
+    label = "в диапазоне" if gap["within_range"] else "вне диапазона"
+    return (f"H = {gap['mm']:.5f} мм · {label}\n"
+            f"{gap['pixels']:.2f} px × {gap['scale']:.8f} мм/px\n"
+            "Ориентир 1,50–3,00 мм включительно • Сравнение до округления").replace(".", ",")
+
 def manifest(w):
     frames = []
     rows = []
@@ -356,6 +376,9 @@ def manifest(w):
                 photo=frame["photo"],
             )
         )
+        gap = record.get("thermal_gap")
+        if gap and gap["scale"] == record["scale"] and gap["line"] in record["lines"]:
+            frames[-1]["manual_gap"] = dict(gap)
         for entry in record.get(KEY, {}).values():
             if entry["status"] in ("positive", "negative"):
                 rows.append(dict(entry, exposure=i))
@@ -807,7 +830,7 @@ class Review:
         if not w.record or not w.save_record():
             return
         frames, rows = manifest(w)
-        if not rows:
+        if not rows and not any("manual_gap" in f for f in frames):
             w.info_message("В файле нет проверенных меток.")
             return
         dest, _ = QFileDialog.getSaveFileName(
@@ -822,7 +845,7 @@ class Review:
             export_file,
             (dest, w.path, w.stamp, frames, rows),
             lambda n: w.info_message(
-                f"Экспортировано решений: {n}. Снимки в JSON не входят."
+                f"Решений: {n}. Замеров H: {sum(1 for f in frames if 'manual_gap' in f)}. Снимки в JSON не входят."
             ),
             w.error,
             background=True,
@@ -1096,7 +1119,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.3.7 · Шов · Industrial Digital Radiography"
+            "RedUsersLab 1.5.4.0 · VISION · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1254,6 +1277,19 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.sync_gv()
 
         self.compact_ui()
+        self.gap_label = self.label()
+        self.gap_button = self.button("H · Последняя линия", self.gap_measure)
+        self.gap_reset = self.button("Сброс H", self.gap_clear)
+        area = self.tabs.widget(1).widget().layout()
+        group = QVBoxLayout()
+        group.addWidget(QLabel("ТЕПЛОВОЙ ЗАЗОР"))
+        self.row(group, self.gap_button, self.gap_reset)
+        group.addWidget(self.gap_label)
+        area.insertLayout(0, group)
+        self.gap_sync()
+        hot = QShortcut(QKeySequence("Ctrl+Alt+V"), self)
+        hot.activated.connect(self.vision_preset)
+        self.shortcuts.append(hot)
 
     def compact_ui(self):
         from PySide6.QtWidgets import QMenu
@@ -1303,7 +1339,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.3.7</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.0 VISION</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1518,7 +1554,10 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         focus_row.addWidget(self.focus_mode, 1)
         proc.insertLayout(3, focus_row)
         power = QHBoxLayout()
-        power.addWidget(QLabel("Усиление"))
+        self.vision_button = self.button("VISION", self.vision_preset)
+        self.vision_button.setToolTip("PRO + VISION 65 % · Ctrl+Alt+V. Сбрасывает ручное окно текущего кадра.")
+        self.vision_button.setStyleSheet("color:#52e5cf;font-weight:600")
+        power.addWidget(self.vision_button)
         power.addWidget(self.focus_power, 1)
         power.addWidget(self.focus_level)
         proc.insertLayout(4, power)
@@ -1606,6 +1645,62 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.tabs.setVisible(visible and not self.review.active)
         self.inspector.setVisible(visible)
 
+    def vision_preset(self):
+        if self.raw is None:
+            return
+        self.apply_profile("PRO")
+        self.quiet_button.setChecked(False)
+        self.strength.setValue(65)
+        self.filter_mode.setCurrentIndex(6)
+        self.view.setFocus()
+
+    def gap_sync(self):
+        if not hasattr(self, "gap_label"):
+            return
+        fr = self.current_record() if self.raw is not None else None
+        gap = (fr or {}).get("thermal_gap")
+        self.gap_reset.setEnabled(bool(gap))
+        self.gap_button.setEnabled(bool(fr and fr["lines"]))
+        msg = "Проведите линию поперёк зазора и проверьте масштаб объекта."
+        if gap:
+            msg = gap_text(gap)
+            if gap["scale"] != self.scale.value() or gap["line"] not in fr["lines"]:
+                msg += "\nЛиния или масштаб изменены. Измерьте повторно."
+        self.gap_label.setText(msg)
+
+    def gap_measure(self, index=-1):
+        fr = self.current_record()
+        if self.raw is None or not fr or not fr["lines"]:
+            return
+        scale = self.scale.value()
+        if not scale:
+            self.info_message("Сначала откалибруйте масштаб объекта по мернику.")
+            return
+        gap = gap_value(fr["lines"][index], scale)
+        if not gap:
+            self.info_message("Проверьте длину линии и масштаб.")
+            return
+        prompt = gap_text(gap) + "\n\nПодтвердите масштаб в плоскости объекта и применимость диапазона. Сохранить H для этой экспозиции?"
+        if fr.get("thermal_gap"):
+            prompt += "\nПрежняя запись H будет заменена."
+        if QMessageBox.question(self, "Тепловой зазор", prompt,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        if fr is self.current_record() and gap["line"] in fr["lines"] and scale == self.scale.value():
+            fr["thermal_gap"] = gap
+            self.gap_sync()
+            self.mark_dirty()
+            self.tabs.setCurrentIndex(1)
+
+    def gap_clear(self):
+        fr = self.current_record()
+        if fr and fr.get("thermal_gap") and QMessageBox.question(
+                self, "Тепловой зазор", "Удалить запись H этой экспозиции?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            fr.pop("thermal_gap", None)
+            self.gap_sync()
+            self.mark_dirty()
+
     def populate_lines(self, menu, hit):
         super().populate_lines(menu, hit)
         if hit is None:
@@ -1620,6 +1715,11 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             self.band.setCurrentIndex(index)
 
         menu.addSeparator()
+        line = list(self.current_record()["lines"][hit])
+        def measure_selected():
+            if token == self.frame_token and hit < len(self.current_record()["lines"]) and self.current_record()["lines"][hit] == line:
+                self.gap_measure(hit)
+        menu.addAction("H · Тепловой зазор").triggered.connect(measure_selected)
         for i, width in enumerate(WIDTHS):
             action = menu.addAction(f"Профиль GV · {width} px")
             action.triggered.connect(lambda checked=False, j=i: choose(j))
@@ -1884,6 +1984,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.sync_gv()
 
     def sync_gv(self):
+        self.gap_sync()
         if not hasattr(self, "gv_button"):
             return
         fr = self.current_record()
@@ -2163,7 +2264,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             elif fr.get("quiet_on"):
                 arguments = (fr.get("quiet_power", 30), mode, strength, *arguments)
                 function = render_quiet
-            elif mode in (1, 2, 3, 4, 5) and strength:
+            elif mode in (1, 2, 3, 4, 5, 6) and strength:
                 arguments = (mode, strength, *arguments)
                 function = render_filtered
         return super().submit(function, arguments, success, failure, background)
@@ -2174,7 +2275,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         if self.raw is not None and fr and not self.space_held:
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
-            if mode in (1, 2, 3, 4, 5) and strength:
+            if mode in (1, 2, 3, 4, 5, 6) and strength:
                 self.title_label.setText(
                     self.title_label.text() + f"  ·  {FILTERS[mode]} {strength}%"
                 )
@@ -2197,6 +2298,21 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
 
 
 def main():
+    if "--smoke-test" in sys.argv:
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as folder:
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            app = QApplication([])
+            app.setApplicationName("VisionSmoke_" + Path(folder).name)
+            app.setOrganizationName("RedUsersLabTests")
+            w = RedUsersLab153()
+            w.show()
+            app.processEvents()
+            sample = np.arange(4096, dtype=np.uint16).reshape(64, 64)
+            a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
+            if b.shape != a.shape or b.dtype != np.uint8 or not w.close():
+                raise RuntimeError("VISION smoke test failed")
+        return
     app = QApplication(sys.argv)
     app.setApplicationName("RedUsersLab152Preview")
     app.setOrganizationName("DefectVisionNDT")
