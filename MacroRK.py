@@ -22,6 +22,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QCheckBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QAbstractItemView,
 )
 
 VERSION = "1.5.4.8"
@@ -133,12 +136,22 @@ def prepare(row):
 
 
 def fill(sheet, c):
+    fill_many(sheet, [c])
+
+
+def fill_many(sheet, rows):
     sheet.Activate()
     sheet.Range("A2:AF303").ClearContents()
+    for index, c in enumerate(rows, 2):
+        put_row(sheet, index, c)
+    sheet.Range("S2" if len(rows) == 1 else f"S2:S{len(rows)+1}").Select()
+
+
+def put_row(sheet, index, c):
     for n, v in enumerate(c, 1):
         if v == "":
             continue
-        cell = sheet.Cells(2, n)
+        cell = sheet.Cells(index, n)
         if isinstance(v, str):
             cell.NumberFormat = "@"
             cell.Value2 = v
@@ -149,10 +162,27 @@ def fill(sheet, c):
             cell.Value2 = (v - datetime(1899, 12, 30)).days
         else:
             cell.Value2 = v
-    sheet.Range("S2").Select()
 
 
 def generate(src, folder, c):
+    return generate_many(src, folder, [c])
+
+
+def ensure_unique(rows):
+    if not rows:
+        raise ValueError("Отметьте хотя бы одну строку.")
+    names = set()
+    for c in rows:
+        name = c[18].replace("/", "-").casefold()
+        if name in names:
+            raise ValueError(
+                f"Повтор имени файла {c[18]}. Снимите отметку с одной из строк."
+            )
+        names.add(name)
+
+
+def generate_many(src, folder, rows):
+    ensure_unique(rows)
     import pythoncom
     from win32com.client import DispatchEx
 
@@ -163,9 +193,8 @@ def generate(src, folder, c):
             file = root / "RK.xlsm"
             copy_checked(src, file)
             out = root / "заключения"
-            stem = c[18].replace("/", "-")
-            xlsb = out / (stem + ".xlsb")
-            pdf = out / (stem + ".pdf")
+            prefix = rows[0][18].replace("/", "-") if len(rows) == 1 else "RK"
+            files = []
             xl = DispatchEx("Excel.Application")
             book = sheet = result = None
             try:
@@ -179,30 +208,39 @@ def generate(src, folder, c):
                     str(file), UpdateLinks=0, ReadOnly=True, AddToMru=False
                 )
                 sheet = book.Worksheets("Start")
-                fill(sheet, c)
+                fill_many(sheet, rows)
                 xl.Run("'RK.xlsm'!Протокол_РК")
-                if not xlsb.exists():
-                    raise ValueError(
-                        "Excel не создал заключение. Проверьте выбор Start!S2 и доступность VBA."
-                    )
                 xl.AutomationSecurity = 3
-                result = xl.Workbooks.Open(
-                    str(xlsb), UpdateLinks=0, ReadOnly=True, AddToMru=False
-                )
-                form = result.Worksheets("заключение РК")
-                for addr, v in [
-                    ("G3", "ЗАКЛЮЧЕНИЕ № " + c[18]),
-                    ("B21", c[9]),
-                    ("C21", c[3]),
-                    ("P6", c[5]),
-                ]:
-                    if str(form.Range(addr).Value2).strip() != v:
-                        raise ValueError(
-                            f"Расхождение с журналом в {addr}. Проверьте выделение S2."
-                        )
-                form.ExportAsFixedFormat(0, str(pdf), 0, False, False)
-                if not pdf.is_file() or not pdf.read_bytes().startswith(b"%PDF-"):
-                    raise ValueError("Не получен PDF")
+                for c in rows:
+                    stem = c[18].replace("/", "-")
+                    xlsb = out / (stem + ".xlsb")
+                    pdf = out / (stem + ".pdf")
+                    if not xlsb.is_file():
+                        continue
+                    result = xl.Workbooks.Open(
+                        str(xlsb), UpdateLinks=0, ReadOnly=True, AddToMru=False
+                    )
+                    form = result.Worksheets("заключение РК")
+                    for addr, v in [
+                        ("G3", "ЗАКЛЮЧЕНИЕ № " + c[18]),
+                        ("B21", c[9]),
+                        ("C21", c[3]),
+                        ("P6", c[5]),
+                    ]:
+                        if str(form.Range(addr).Value2).strip() != v:
+                            raise ValueError(
+                                f"{stem} — расхождение с журналом в {addr}."
+                            )
+                    form.ExportAsFixedFormat(0, str(pdf), 0, False, False)
+                    result.Close(False)
+                    form = result = None
+                    if not pdf.is_file() or not pdf.read_bytes().startswith(b"%PDF-"):
+                        raise ValueError(f"Не получен PDF для {stem}")
+                    files.extend((xlsb, pdf))
+                if not files:
+                    raise ValueError(
+                        "Нет готовых заключений. Проверьте выделение на листе Start и доступность VBA."
+                    )
             finally:
                 with suppress(Exception):
                     xl.DisplayAlerts = False
@@ -219,13 +257,13 @@ def generate(src, folder, c):
                         xl.Quit()
                 form = sheet = book = result = xl = None
             # Only publish a complete pair. New output folder for every invocation.
-            dest = Path(tempfile.mkdtemp(prefix=stem + "_", dir=folder))
+            dest = Path(tempfile.mkdtemp(prefix=prefix + "_", dir=folder))
             try:
-                for f in (xlsb, pdf):
+                for f in files:
                     with (dest / f.name).open("xb") as target:
                         target.write(f.read_bytes())
             except Exception:
-                for f in (xlsb, pdf):
+                for f in files:
                     (dest / f.name).unlink(missing_ok=True)
                 dest.rmdir()
                 raise
@@ -251,18 +289,83 @@ class Dialog(QDialog):
             self.layout_main.addWidget(w)
             return w
 
-        line(f"{c[18]}    •    {c[5]}    /    {c[9]}").setStyleSheet(
-            "font-size:18px;color:#68dfc7;font-weight:bold"
-        )
-        line(
-            f"Журнал • строка {row['row_number']}    |    {c[2]:%d.%m.%Y}    |    {c[21]} эксп.\n{c[3]}\nРешение в R — {c[17]}\nОписание в U — {c[20]}"
-        )
-        line(
-            "Excel получит одну строку журнала. В окне «Выделить нужные стыки» укажите S2 и нажмите ОК. Затем подтвердите «Выполнено!». Дождитесь сохранения обоих файлов."
-        )
+        self.grid = None
         self.special = QCheckBox("В столбце AF указано «П» (для техкарты РК-02)")
-        self.special.setChecked(c[31] == "П")
-        self.layout_main.addWidget(self.special)
+        if isinstance(row, list):
+            self.resize(930, 560)
+            self.title = line("")
+            self.title.setStyleSheet("font-size:17px;color:#68dfc7;font-weight:bold")
+            self.grid = QTableWidget(len(row), 8)
+            self.grid.setHorizontalHeaderLabels(
+                [
+                    "В PDF",
+                    "Строка",
+                    "Заключение",
+                    "Линия",
+                    "Стык",
+                    "AF · П",
+                    "Решение",
+                    "Описание U / проверка",
+                ]
+            )
+            self.grid.verticalHeader().hide()
+            self.grid.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.layout_main.addWidget(self.grid, 1)
+            for i, r in enumerate(row):
+                try:
+                    data = prepare(r)
+                    note = data[20]
+                except ValueError as exc:
+                    data = None
+                    note = str(exc)
+                self.c.append(data)
+                for col, val in enumerate(
+                    (
+                        "",
+                        r["row_number"],
+                        r["report"],
+                        r["line"],
+                        r["joint"],
+                        "",
+                        r["result"],
+                        note,
+                    )
+                ):
+                    item = QTableWidgetItem(str(val))
+                    item.setToolTip(str(val))
+                    if col in (0, 5):
+                        item.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+                            if data
+                            else Qt.ItemFlag.NoItemFlags
+                        )
+                        item.setCheckState(
+                            Qt.CheckState.Checked
+                            if data and (col == 0 or data[31] == "П")
+                            else Qt.CheckState.Unchecked
+                        )
+                    if data is None and col == 7:
+                        from PySide6.QtGui import QColor
+
+                        item.setForeground(QColor("#ff977c"))
+                    self.grid.setItem(i, col, item)
+            for i, width in enumerate((58, 72, 151, 154, 80, 62, 100)):
+                self.grid.setColumnWidth(i, width)
+            self.grid.horizontalHeader().setStretchLastSection(True)
+            self.grid.itemChanged.connect(self.count_rows)
+            self.count_rows()
+        else:
+            line(f"{c[18]}    •    {c[5]}    /    {c[9]}").setStyleSheet(
+                "font-size:18px;color:#68dfc7;font-weight:bold"
+            )
+            line(
+                f"Журнал • строка {row['row_number']}    |    {c[2]:%d.%m.%Y}    |    {c[21]} эксп.\n{c[3]}\nРешение в R — {c[17]}\nОписание в U — {c[20]}"
+            )
+            self.special.setChecked(c[31] == "П")
+            self.layout_main.addWidget(self.special)
+        line(
+            "В окне Excel «Выделить нужные стыки» выделите мышью любую ячейку каждой нужной строки или протяните диапазон. Ctrl добавляет отдельные области. Нажмите ОК и подтвердите «Выполнено!»."
+        )
         line(
             "Проверьте техкарту, условия контроля, реквизиты и ФИО в полученном бланке. VBA может пересчитать число участков. Подписи программа не добавляет."
         )
@@ -275,25 +378,53 @@ class Dialog(QDialog):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
 
+    def chosen(self):
+        if self.grid is None:
+            c = list(self.c)
+            c[31] = "П" if self.special.isChecked() else ""
+            return [c]
+        rows = []
+        for i, data in enumerate(self.c):
+            if data and self.grid.item(i, 0).checkState() == Qt.CheckState.Checked:
+                c = list(data)
+                c[31] = (
+                    "П"
+                    if self.grid.item(i, 5).checkState() == Qt.CheckState.Checked
+                    else ""
+                )
+                rows.append(c)
+        return rows
+
+    def count_rows(self, *args):
+        n = len(self.chosen())
+        self.title.setText(
+            f"К выгрузке {n} из {len(self.c)}   •   С ошибками {self.c.count(None)}   •   На листе Start строки со 2 по {n+1}"
+            if n
+            else "Нет выбранных строк для выгрузки"
+        )
+
     def launch(self):
         if os.name != "nt":
             self.info.setText("Запуск VBA доступен в Windows с Microsoft Excel.")
             return
         try:
+            rows = self.chosen()
+            ensure_unique(rows)
             src = template(self)
             if not src:
                 return
             folder = QFileDialog.getExistingDirectory(self, "Куда сохранить заключение")
             if not folder:
                 return
-            c = list(self.c)
-            c[31] = "П" if self.special.isChecked() else ""
+            self.sent = rows
             self.pool = ThreadPoolExecutor(max_workers=1)
-            self.job = self.pool.submit(generate, src, folder, c)
+            self.job = self.pool.submit(generate_many, src, folder, rows)
             self.start.setEnabled(False)
             self.special.setEnabled(False)
+            if self.grid is not None:
+                self.grid.setEnabled(False)
             self.info.setText(
-                "Откройте окно Excel через Alt+Tab и выберите S2. Не закрывайте Excel вручную."
+                "В Excel выделите мышью нужные строки на листе Start. Не закрывайте Excel вручную."
             )
             self.timer.start(250)
         except Exception as exc:
@@ -307,6 +438,8 @@ class Dialog(QDialog):
         self.pool.shutdown(wait=False)
         self.start.setEnabled(True)
         self.special.setEnabled(True)
+        if self.grid is not None:
+            self.grid.setEnabled(True)
         try:
             dest = job.result()
         except Exception as exc:
@@ -315,7 +448,18 @@ class Dialog(QDialog):
                 + str(exc)
             )
             return
-        self.info.setText("Готово. " + str(dest))
+        missed = [
+            c[18]
+            for c in self.sent
+            if not (dest / (c[18].replace("/", "-") + ".pdf")).is_file()
+        ]
+        self.info.setText(
+            f"Готово {len(self.sent)-len(missed)} из {len(self.sent)}. {dest}"
+        )
+        if missed:
+            QMessageBox.warning(
+                self, "Частичный выбор в Excel", "Не сформированы\n" + ", ".join(missed)
+            )
         with suppress(OSError):
             os.startfile(str(dest))
 
@@ -333,4 +477,4 @@ class Dialog(QDialog):
 def show(parent, row):
     if row is None:
         raise ValueError("Выберите строку журнала")
-    Dialog(parent, row, prepare(row)).exec()
+    Dialog(parent, row, [] if isinstance(row, list) else prepare(row)).exec()
