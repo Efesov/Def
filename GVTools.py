@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.8 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.4.9 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import hashlib
@@ -47,7 +47,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.8"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.9"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -1223,7 +1223,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.4.8 · VISION · Industrial Digital Radiography"
+            "RedUsersLab 1.5.4.9 · VISION · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1443,7 +1443,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.8 VISION · RK2</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.9 VISION · REPORT</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -2488,6 +2488,11 @@ def main():
                 raise RuntimeError("AI center smoke test failed")
             center.reject()
             import MacroRK
+            from PySide6.QtPdfWidgets import QPdfView
+            history = MacroRK.ReportHistory(w)
+            if not isinstance(history.viewer, QPdfView):
+                raise RuntimeError("Qt PDF unavailable")
+            history.close()
             if sys.platform == "win32":
                 import pythoncom
                 from win32com.client import DispatchEx
