@@ -1,2517 +1,654 @@
-"""RedUsersLab 1.5.4.8 — raw GV profiles, region contrast and display filters."""
-
-import csv
-import hashlib
-import json
-from datetime import datetime, timezone
-import math
-import sys
-from pathlib import Path
-import cv2
-import numpy as np
-from PySide6.QtCore import Qt, QPointF, QRectF, Signal
-from PySide6.QtGui import (
-    QColor,
-    QKeySequence,
-    QPainter,
-    QPainterPath,
-    QPixmap,
-    QPen,
-    QShortcut,
-    QTransform,
-)
-from PySide6.QtWidgets import (
-    QApplication,
-    QComboBox,
-    QDockWidget,
-    QMenu,
-    QProgressBar,
-    QScrollArea,
-    QFileDialog,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QSlider,
-    QSpinBox,
-    QTabWidget,
-    QVBoxLayout,
-    QWidget,
-)
-from PySide6.QtWidgets import QMessageBox, QInputDialog
-import VisionPreview
-import AICenter
-from PySide6.QtCore import QTimer
-import WeldRegion
-import WeldTools
-import DefectVision as dv
-import RedUsersLab as archive
-import DefectCards as cards
-
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.8"
-AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
-FILTERS = [
-    "Без усиления",
-    "Локальный контраст",
-    "Мелкие детали",
-    "Снижение шума",
-    "Шов · обзор",
-    "Шов · детали",
-    "VISION",
-]
-COLORS = ("#47dfcf", "#ffbf69")
-CENTER = Qt.AlignmentFlag.AlignCenter
-
-
-SIZES = ((20, 55), (55, 20), (15, 15))
-WIDTHS = (1, 11, 21)
-
-
-def snr_raw(raw, x, y, width, height):
-    """Diagnostic raw GV statistics. No detector response linearization."""
-    if (width, height) not in SIZES or not (
-        0 <= x <= raw.shape[1] - width and 0 <= y <= raw.shape[0] - height
-    ):
-        raise ValueError("Рамка выходит за границы кадра")
-    area = raw[y : y + height, x : x + width].astype(np.float64)
-    mean = float(area.mean())
-    sigma = float(area.std())
-    rows = area.T if width > height else area
-    spread = rows.std(axis=1)
-    median = (
-        float(np.median(rows.mean(axis=1) / spread)) if np.all(spread > 0) else None
-    )
-    return mean, sigma, mean / sigma if sigma > 0 else None, median
-
-
-def profile(raw, line, width=1):
-    """Sample raw pixels using the same floor convention as the image cursor."""
-    x, y, a, b = map(float, line)
-    length = math.hypot(a - x, b - y)
-    h, w = raw.shape
-    if not (0 <= x < w and 0 <= a < w and 0 <= y < h and 0 <= b < h and length > 0):
-        raise ValueError("Линия вне кадра или нулевой длины")
-    n = math.ceil(length) + 1
-    xs = np.floor(np.linspace(x, a, n)).astype(np.intp)
-    ys = np.floor(np.linspace(y, b, n)).astype(np.intp)
-    if width not in WIDTHS:
-        raise ValueError("Недопустимая ширина полосы")
-    g = raw[ys, xs].astype(np.float64)
-    if width > 1:
-        counts = np.ones(n, dtype=int)
-        xx = np.linspace(x, a, n)
-        yy = np.linspace(y, b, n)
-        for k in range(-(width // 2), width // 2 + 1):
-            if k == 0:
-                continue
-            u = np.floor(xx - k * (b - y) / length).astype(np.intp)
-            v = np.floor(yy + k * (a - x) / length).astype(np.intp)
-            valid = (u >= 0) & (u < w) & (v >= 0) & (v < h)
-            g[valid] += raw[v[valid], u[valid]]
-            counts += valid
-        g /= counts
-    return np.linspace(0, length, n), xs, ys, g
-
-
-def region_stats(raw, rect):
-    x, y, a, b = map(int, rect)
-    if not (0 <= x < a <= raw.shape[1] and 0 <= y < b <= raw.shape[0]):
-        raise ValueError("Выделите прямоугольник в пределах кадра")
-    area = raw[y:b, x:a]
-    return (
-        area.size,
-        float(np.mean(area, dtype=np.float64)),
-        float(np.std(area, dtype=np.float64)),
-    )
-
-
-def contrast(a, b):
-    delta = a[1] - b[1]
-    return delta, 100 * abs(delta) / abs(b[1]) if b[1] else None
-
-
-def cnr(a, b):
-    """Descriptive two-ROI metric using population standard deviation of B."""
-    if b[0] < 2 or b[2] <= 0:
-        return None
-    return abs(a[1] - b[1]) / b[2]
-
-
-def enhance(image, mode, strength):
-    """Display-only processing after the engine's windowing. Never write into source."""
-    if not mode or not strength:
-        return image
-    alpha = strength / 100.0
-    if mode == 1:
-        target = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(12, 8)).apply(image)
-    elif mode == 2:
-        base = cv2.GaussianBlur(image, (0, 0), 1.6)
-        detail = np.clip(cv2.subtract(image, base, dtype=cv2.CV_16S), -16, 16)
-        target = cv2.addWeighted(image, 1.0, detail, 1.3, 0, dtype=cv2.CV_8U)
-    elif mode == 3:
-        target = cv2.bilateralFilter(image, 5, 16, 2.0)
-    else:
-        raise ValueError("Неизвестный фильтр")
-    return cv2.addWeighted(image, 1 - alpha, target, alpha, 0)
-
-
-def weld_view(raw, photo, limits, settings, base, mode, strength):
-    """Blend local structure from native GV into the current view. Display only."""
-    if strength <= 0:
-        return base
-    if mode not in (4, 5):
-        raise ValueError("Неизвестный режим шва")
-    fine = mode == 5
-    # Median absolute difference between adjacent pixels, sampled across the image.
-    sample = raw[::5, ::4].astype(np.float32)
-    neighbor = raw[::5, 1::4].astype(np.float32)
-    diff = sample[:, : neighbor.shape[1]] - neighbor
-    sigma = float(np.median(np.abs(diff))) / 0.953872 if diff.size else 0.0
-    span = max(float(limits[1] - limits[0]), 1e-10)
-    floor = max(sigma, span / 1200)
-    sign = (-1 if photo == "MONOCHROME1" else 1) * (-1 if settings["negative"] else 1)
-    result = np.empty_like(base)
-    # Bounded scratch space for large exposures. Overlap covers all local kernels.
-    radius = 10 if fine else 26
-    margin = 4 * radius + 16
-    h, w = raw.shape
-    alpha = min(100, strength) / 100
-    for start in range(0, h, 1024):
-        for left in range(0, w, 2048):
-            end = min(start + 1024, h)
-            right = min(left + 2048, w)
-            y = max(0, start - margin)
-            x = max(0, left - margin)
-            block = raw[y : end + margin, x : right + margin].astype(np.float32)
-            smooth = cv2.GaussianBlur(block, (0, 0), 0.95 if fine else 1.65)
-            # Three box passes approximate a wide Gaussian with no resize seams.
-            trend = smooth
-            for _ in range(3):
-                trend = cv2.blur(trend, (2 * radius + 1,) * 2)
-            band = smooth - trend
-            broad = cv2.GaussianBlur(band, (0, 0), 1.85 if fine else 3.2)
-            residual = band - broad
-            noise2 = (floor * (0.62 if fine else 0.43)) ** 2
-            band = broad + residual * (
-                residual * residual / (residual * residual + noise2)
-            )
-            # Reduce gain on steep transitions, including labels and edges.
-            rms = cv2.blur(band * band, (2 * radius + 1,) * 2)
-            z = band / np.sqrt(rms * 0.52 + (floor * (2.1 if fine else 2.65)) ** 2)
-            detail = 128 + sign * 98 * np.tanh(z)
-            sl = np.s_[start:end, left:right]
-            local = detail[start - y : end - y, left - x : right - x]
-            # Retain underlying brightness at maximum setting.
-            weight = alpha * 0.78
-            result[sl] = cv2.addWeighted(
-                base[sl], 1 - weight, local, weight, 0, dtype=cv2.CV_8U
-            )
-    return result
-
-
-def render_filtered(mode, strength, *args):
-    base = dv.process_image(*args)
-    if mode == 6 and strength:
-        return VisionPreview.vision_preview(args[0], args[1], base, strength / 100.0)
-    if mode in (4, 5):
-        return weld_view(*args[:4], base, mode, strength)
-    return enhance(base, mode, strength)
-
-
-def _feature_weight(plane, minimum):
-    """Protect local extrema and edges relative to nearby high frequency variation."""
-    low = cv2.GaussianBlur(plane, (17, 17), 2.45)
-    diff = cv2.absdiff(plane, low)
-    # Winsorize before estimating background fluctuations near isolated points.
-    rough = cv2.blur(diff, (21, 21))
-    sigma = cv2.blur(np.minimum(diff, rough * 2.35), (21, 21))
-    sigma = np.maximum(sigma * 1.28, minimum)
-    # An isolated bright/dark point may be just one pixel wide.
-    peak = diff / sigma
-    sm = cv2.GaussianBlur(plane, (5, 5), 0.8)
-    gx = cv2.Sobel(sm, cv2.CV_32F, 1, 0, scale=0.125)
-    gy = cv2.Sobel(sm, cv2.CV_32F, 0, 1, scale=0.125)
-    grad = cv2.magnitude(gx, gy)
-    avg = cv2.blur(grad, (21, 21))
-    score = np.maximum(peak, grad / np.maximum(1.38 * avg, minimum))
-    protection = np.clip((score - 1.35) / 1.5, 0.0, 1.0)
-    protection *= protection * (3.0 - 2.0 * protection)
-    return protection, low
-
-
-def suppress_grain(image, raw, amount):
-    """Optional final display pass. No frame averaging or interpolation between exposures."""
-    if not amount:
-        return image
-    if image.shape != raw.shape or image.ndim != 2 or image.dtype != np.uint8:
-        raise ValueError("Неверная геометрия или тип изображения")
-    height, width = image.shape
-    out = np.empty_like(image)
-    # Halo exceeds the combined support of smoothing, noise estimate and dilation.
-    pad = 36
-    mix = 0.85 * min(100, max(0, int(amount))) / 100.0
-    for y in range(0, height, 640):
-        for x in range(0, width, 1536):
-            top, left = max(0, y - pad), max(0, x - pad)
-            bottom, right = min(height, y + 640), min(width, x + 1536)
-            block = np.s_[top : bottom + pad, left : right + pad]
-            src = image[block].astype(np.float32)
-            guard, _ = _feature_weight(raw[block].astype(np.float32), 1.0e-10)
-            visible, low = _feature_weight(src, 0.65)
-            guard = np.maximum(guard, visible)
-            guard = np.maximum(guard, 0.35 * cv2.dilate(guard, None))
-            # Bound every correction in display levels, never rewrite the source.
-            delta = np.clip(low - src, -18.0, 18.0) * (1.0 - guard) * mix
-            dst = np.clip(np.rint(src + delta), 0, 255).astype(np.uint8)
-            out[y:bottom, x:right] = dst[
-                y - top : bottom - top, x - left : right - left
-            ]
-    return out
-
-
-def render_quiet(amount, mode, strength, *args):
-    normal = render_filtered(mode, strength, *args)
-    return suppress_grain(normal, args[0], amount)
-
-
-def render_inside(original, tracks, width, amount, mode, strength, *args):
-    if not tracks:
-        return original.copy()
-    processed = render_quiet(amount, mode, strength, *args)
-    return WeldTools.local_image(processed, original, tracks, width)
-
-
-def number(v):
-    return f"{v:.2f}".replace(".", ",") if v is not None else "—"
-
-
-def export_profile(path, data, scale, frame, index, width=1):
-    path = Path(path)
-    if path.suffix.lower() != ".csv":
-        raise ValueError("Выберите расширение .csv")
-    with path.open("x", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.writer(stream, delimiter=";")
-        writer.writerow(
-            [
-                "Экспозиция",
-                "Линия",
-                "Расстояние px",
-                "Расстояние мм",
-                "X px",
-                "Y px",
-                "GV" if width == 1 else f"Среднее GV, полоса {width} px",
-            ]
-        )
-        for d, x, y, g in zip(*data):
-            writer.writerow(
-                [
-                    frame,
-                    index,
-                    str(float(d)).replace(".", ","),
-                    str(float(d * scale)).replace(".", ",") if scale > 0 else "",
-                    int(x),
-                    int(y),
-                    str(float(g)).replace(".", ","),
-                ]
-            )
-
-
-# Local indication review · © Алексей Ефесов
-FIELDS = ("", "round", "edge", "centre")
-PALETTE = {"pending": "#ffb960", "positive": "#50e5b3", "negative": "#ff818b"}
-STATUS = {"pending": "На проверке", "positive": "Подтверждено", "negative": "Отклонено"}
-KEY = "indication_reviews_v1"
-
-
-def review_counts(rows):
-    from collections import Counter
-    yes = [r for r in rows if r["status"] == "positive"]
-    return dict(frames=len({r["exposure"] for r in rows}), positive=len(yes),
-                manual=sum(r["mode"] == "manual" for r in yes),
-                negative=sum(r["status"] == "negative" for r in rows),
-                classes=dict(Counter(r.get("class_code") or "Без класса" for r in yes)))
-
-
-def export_file(target, source, stamp, frames, rows):
-    """Export a portable manifest. No pixels, local paths or journal data."""
-    target = Path(target)
-    if target.suffix.lower() != ".json" or target.exists():
-        raise ValueError("Укажите новое имя файла .json")
-    dv.verify_source(source, stamp)
-    sha = hashlib.sha256()
-    with open(source, "rb") as f:
-        for chunk in iter(lambda: f.read(2**20), b""):
-            sha.update(chunk)
-    dv.verify_source(source, stamp)
-    result = dict(
-        version=VERSION,
-        source=Path(source).name,
-        sha256=sha.hexdigest(),
-        coordinates="original pixels [x0,y0,x1,y1), exposure starts at 1",
-        statistics=review_counts(rows),
-        scope="Reviewed suggestions and confirmed manual boxes only. Negative rejects this proposal only. Other pixels are unlabeled.",
-        exposures=frames,
-        reviews=rows,
-    )
-    with target.open("x", encoding="utf-8") as out:
-        try:
-            json.dump(result, out, ensure_ascii=False, indent=2, allow_nan=False)
-        except Exception:
-            out.close()
-            target.unlink(missing_ok=True)
-            raise
-    return len(rows)
-
-
-def gap_value(line, scale):
-    pixels = math.dist(line[:2], line[2:])
-    value = pixels * scale
-    if not (pixels > 0 and scale > 0 and math.isfinite(value)):
-        return None
-    return dict(line=list(line), scale=scale, pixels=pixels, mm=value,
-                range_mm=[1.5, 3.0], within_range=1.5 <= value <= 3.0,
-                saved_utc=datetime.now(timezone.utc).isoformat())
-
-def gap_text(gap):
-    label = "в диапазоне" if gap["within_range"] else "вне диапазона"
-    return (f"H = {gap['mm']:.5f} мм · {label}\n"
-            f"{gap['pixels']:.2f} px × {gap['scale']:.8f} мм/px\n"
-            "Ориентир 1,50–3,00 мм включительно • Сравнение до округления").replace(".", ",")
-
-def manifest(w):
-    frames = []
-    rows = []
-    for i, (frame, record) in enumerate(zip(w.frames, w.record["frames"]), 1):
-        frames.append(
-            dict(
-                exposure=i,
-                width=frame["width"],
-                height=frame["height"],
-                photo=frame["photo"],
-            )
-        )
-        gap = record.get("thermal_gap")
-        if gap and gap["scale"] == record["scale"] and gap["line"] in record["lines"]:
-            frames[-1]["manual_gap"] = dict(gap)
-        for entry in record.get(KEY, {}).values():
-            if entry["status"] in ("positive", "negative"):
-                rows.append(dict(entry, exposure=i))
-    return frames, rows
-
-
-def badge(text, color):
-    a = QLabel(text)
-    a.setStyleSheet("font-size:11px;font-weight:600;color:" + color)
-    return a
-
-
-class Review:
-    def __init__(self, w, head, icon):
-        self.w = w
-        self.v = w.view
-        self.v.review = self
-        self.active = False
-        self.idx = -1
-        self.items = []
-        self.token = None
-        self.toggle = QPushButton("Проверка")
-        self.toggle.setIcon(icon("M3 12l6 6 12-13", "#61e3c2"))
-        self.toggle.setCheckable(True)
-        self.toggle.toggled.connect(self.open)
-        head.insertWidget(head.indexOf(w.gv_button) + 1, self.toggle)
-        self.panel = QScrollArea()
-        self.panel.setWidgetResizable(True)
-        self.panel.setMinimumWidth(264)
-        page = QWidget()
-        self.panel.setWidget(page)
-        w.inspector.layout().addWidget(self.panel)
-        self.panel.hide()
-        col = QVBoxLayout(page)
-        col.setContentsMargins(10, 9, 10, 9)
-        col.setSpacing(9)
-
-        def row(*widgets):
-            line = QHBoxLayout()
-            for item in widgets:
-                line.addWidget(item)
-            col.addLayout(line)
-
-        title = QLabel("Проверка меток")
-        title.setStyleSheet("font-size:18px;font-weight:600;color:#eef6ff")
-        row(title, w.button("×", self.toggle.click))
-        self.mode = QComboBox()
-        self.level = QComboBox()
-        for proxy, original in (
-            (self.mode, w.screen_mode),
-            (self.level, w.sensitivity_mode),
-        ):
-            proxy.addItems([original.itemText(i) for i in range(original.count())])
-            proxy.setCurrentIndex(original.currentIndex())
-            proxy.currentIndexChanged.connect(original.setCurrentIndex)
-            original.currentIndexChanged.connect(proxy.setCurrentIndex)
-            col.addWidget(proxy)
-        self.add_box = w.button("+  Обвести вручную", self.start_manual)
-        self.add_box.setStyleSheet("QPushButton:enabled{color:#62e8c6;background:#173334;border:1px solid #296661}")
-        col.addWidget(self.add_box)
-        self.zoom = w.button("К метке", self.focus)
-        row(self.zoom, w.button("К шву", w.fit_weld), w.button("Весь кадр", w.fit_view))
-        self.summary = QLabel()
-        col.addWidget(self.summary)
-        self.progress = QProgressBar()
-        self.progress.setFixedHeight(5)
-        self.progress.setTextVisible(False)
-        self.progress.setStyleSheet(
-            "QProgressBar{border:0;background:#293946} QProgressBar::chunk{background:#52d9b8}"
-        )
-        col.addWidget(self.progress)
-        self.prev = w.button("‹", lambda: self.step(-1))
-        self.next = w.button("›", lambda: self.step(1))
-        for b in (self.prev, self.next):
-            b.setFixedWidth(36)
-        self.counter = QLabel()
-        self.counter.setAlignment(Qt.AlignCenter)
-        row(self.prev, self.counter, self.next)
-        self.preview = QLabel()
-        self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setFixedHeight(156)
-        self.preview.setStyleSheet("background:#090f16;border-radius:6px;color:#90a4bb")
-        self.preview.setWordWrap(True)
-        col.addWidget(self.preview)
-        self.coords = badge("", "#a7bcd1")
-        col.addWidget(self.coords)
-        self.klass = QComboBox()
-        self.klass.addItem("Индикация без класса", None)
-        for label in dv.DEFECT_TYPES:
-            if label.split()[0] in (
-                "Aa",
-                "Ab",
-                "Ac",
-                "Da",
-                "Db",
-                "Dc",
-                "Ea",
-                "Eb",
-                "Ec",
-                "Fa",
-                "Fb",
-                "Fc",
-                "Fd",
-                "OTHER",
-            ):
-                self.klass.addItem(label, label.split()[0])
-        self.klass.addItem("H — тепловой зазор", "H")
-        col.addWidget(self.klass)
-        self.accept = w.button("✓  Подтвердить", lambda: self.decide("positive"))
-        self.reject = w.button("×  Отклонить", lambda: self.decide("negative"))
-        for b, bg, fg in [
-            (self.accept, "#15483f", "#80f4cb"),
-            (self.reject, "#482833", "#ffabb0"),
-        ]:
-            b.setStyleSheet(
-                "QPushButton:enabled{background:"
-                + bg
-                + ";color:"
-                + fg
-                + ";border:1px solid "
-                + bg
-                + ";font-weight:bold;padding:7px 4px}QPushButton:hover{border-color:white}"
-            )
-        row(self.accept, self.reject)
-        self.clear = w.button("Снять решение", lambda: self.decide("pending"))
-        self.skip = w.button("К новой метке", self.pending)
-        row(self.clear, self.skip)
-        self.note = w.label(
-            "ЛКМ — выбор, ПКМ — решение. Класс выберите до подтверждения. Отказ касается только подсказки. Удерживайте пробел на снимке для сверки."
-        )
-        self.note.setStyleSheet("color:#97abc1;font-size:12px")
-        self.totals = w.label()
-        self.totals.setStyleSheet("color:#b6dfeb;background:#142332;padding:8px;border-radius:5px")
-        col.addWidget(self.totals)
-        col.addWidget(self.note)
-        col.addStretch()
-        self.output = w.button("Экспорт разметки DCM  ·  JSON", self.export)
-        col.addWidget(self.output)
-        self.sync()
-
-    def start_manual(self):
-        if not self.active or self.w.raw is None:
-            return
-        if self.v.picking == "manual":
-            self.w.tool("pan")
-            return
-        self.w.tool("roi")
-        self.v.picking = "manual"
-        self.draw_token = self.w.frame_token
-        self.add_box.setText("Отмена · ПКМ")
-        self.v.setFocus()
-        self.w.statusBar().showMessage("Обведите одну индикацию мышью. ПКМ — отмена.")
-
-    def finish_manual(self, data):
-        w = self.w
-        w.tool("pan")
-        token = self.draw_token
-        if not self.active or w.raw is None or token != w.frame_token or w.space_held:
-            return
-        x, y, a, b = map(int, data)
-        h, width = w.raw.shape
-        if not (0 <= x < a <= width and 0 <= y < b <= h):
-            return
-        box = [x, y, a, b]
-        key = "manual:" + ",".join(map(str, box))
-        if key in self.records():
-            self.sync_keep(key)
-            return
-        for other, entry in self.records().items():
-            if entry["bbox"] == box:
-                w.info_message("Для этих координат уже есть решение. Проверьте прежнюю метку.")
-                return
-        labels = [self.klass.itemText(i) for i in range(1, self.klass.count())]
-        choice, ok = QInputDialog.getItem(w, "Подтвердить ручную метку",
-            f"Экспозиция {w.index+1} · {a-x} × {b-y} px\nВыберите класс. OK сохранит подтверждённую область.",
-            labels, 0, False)
-        if not ok or not self.active or token != w.frame_token:
-            return
-        try:
-            dv.verify_source(w.path, w.stamp)
-        except Exception as exc:
-            w.error(exc)
-            return
-        fr = w.current_record()
-        prev = fr.get(KEY, {})
-        entry = dict(mode="manual", bbox=box, class_code=self.klass.itemData(labels.index(choice)+1),
-                     status="positive", updated=datetime.now(timezone.utc).isoformat(), version=VERSION)
-        fr[KEY] = {**prev, key: entry}
-        if not w.save_record():
-            fr[KEY] = prev
-            w.mark_dirty()
-        self.sync_keep(key)
-
-    def update_counts(self):
-        if not self.w.record:
-            self.totals.clear()
-            return
-        frames, rows = manifest(self.w)
-        s = review_counts(rows)
-        classes = "   ".join(f"{k} × {v}" for k, v in sorted(s["classes"].items()))
-        self.totals.setText(
-            f"DCM   ·   С решениями {s['frames']} из {len(frames)}\n"
-            f"Подтверждено {s['positive']}   ·   Вручную {s['manual']}\n"
-            f"Отклонено подсказок {s['negative']}\n" + classes)
-
-    def open(self, on):
-        w = self.w
-        self.active = on
-        w.inspector.show()
-        w.section.setVisible(not on)
-        w.tabs.setVisible(not on)
-        self.panel.setVisible(on)
-        if on:
-            w.edit_band.setChecked(False)
-            w.tool("pan")
-            self.previous = (
-                w.weld_button.isChecked(),
-                w.screen_mode.currentIndex(),
-                w.sensitivity_mode.currentIndex(),
-            )
-            w.weld_button.setChecked(True)
-            if not self.mode.currentIndex():
-                self.mode.setCurrentIndex(1)
-        else:
-            w.cancel_pick()
-            weld, mode, level = self.previous
-            w.screen_mode.setCurrentIndex(mode)
-            w.sensitivity_mode.setCurrentIndex(level)
-            w.weld_button.setChecked(weld)
-        self.sync()
-
-    def records(self):
-        return (self.w.current_record() or {}).get(KEY, {})
-
-    def sync(self):
-        w = self.w
-        v = self.v
-        keep = self.items[self.idx][0] if self.idx >= 0 and self.token and self.token[0] == w.frame_token else None
-        self.idx = -1
-        self.items = []
-        self.token = None
-        v.update()
-        if not self.active:
-            return
-        mode = v.mark_kind
-        self.add_box.setEnabled(w.raw is not None)
-        self.update_counts()
-        if w.raw is not None and w.current_record() is not None:
-            self.token = (w.frame_token, w.hint_key)
-            h, b = w.raw.shape
-            for x, y, dx, dy in (v.suggestions if mode else ()):
-                box = [
-                    max(0, int(x)),
-                    max(0, int(y)),
-                    min(b, int(x + dx)),
-                    min(h, int(y + dy)),
-                ]
-                key = FIELDS[mode] + ":" + ",".join(map(str, box))
-                self.items.append((key, box))
-            self.items.sort(
-                key=lambda t: (
-                    (t[1][1], t[1][0])
-                    if v.weld_tracks and v.weld_tracks[0]
-                    else (t[1][0], t[1][1])
-                )
-            )
-            known = {k for k, _ in self.items}
-            for k, entry in self.records().items():
-                if entry["mode"] in ("manual", FIELDS[mode]) and k not in known:
-                    self.items.append((k, entry["bbox"]))
-        self.select(next((i for i, (k, _) in enumerate(self.items) if k == keep), 0))
-
-    def status(self, key):
-        return self.records().get(key, {}).get("status", "pending")
-
-    def select(self, i):
-        w = self.w
-        n = len(self.items)
-        self.idx = i % n if n else -1
-        self.v.update()
-        states = [self.status(k) for k, _ in self.items]
-        yes = states.count("positive")
-        no = states.count("negative")
-        self.summary.setText(
-            f'<b style="color:#50e5b3">✓ {yes}</b>&nbsp;&nbsp;&nbsp;<b style="color:#ff818b">× {no}</b>&nbsp;&nbsp;&nbsp;<span style="color:#ffbf69">Осталось {n-yes-no}</span>'
-        )
-        self.progress.setRange(0, max(n, 1))
-        self.progress.setValue(yes + no)
-        for b in (
-            self.zoom,
-            self.klass,
-            self.prev,
-            self.next,
-            self.accept,
-            self.reject,
-        ):
-            b.setEnabled(bool(n))
-        self.skip.setEnabled(yes + no < n)
-        self.clear.setText("Снять решение")
-        self.clear.setEnabled(False)
-        self.output.setEnabled(w.record is not None)
-        self.klass.setCurrentIndex(0)
-        if not n:
-            self.counter.setText("Нет меток")
-            self.coords.clear()
-            msg = (
-                "Откройте снимок"
-                if w.raw is None
-                else (
-                    "Включите поиск"
-                    if not self.mode.currentIndex()
-                    else (
-                        w.hint_label.text()
-                        if self.v.weld_tracks
-                        else w.weld_note.text()
-                    )
-                )
-            )
-            self.preview.setText(msg or "Нет подсказок в этой зоне")
-            return
-        k, box = self.items[self.idx]
-        if k.startswith("manual:"):
-            self.reject.setEnabled(False)
-            self.clear.setText("Удалить рамку")
-        st = self.status(k)
-        self.clear.setEnabled(st != "pending")
-        label = self.records().get(k, {}).get("class_code")
-        if label:
-            self.klass.setCurrentIndex(max(0, self.klass.findData(label)))
-        self.counter.setText(
-            f'<b>{self.idx+1} / {n}</b>&nbsp;&nbsp;&nbsp;<span style="color:{PALETTE[st]}">{STATUS[st]}</span>'
-        )
-        x, y, a, b = box
-        cx = (x + a) // 2
-        cy = (y + b) // 2
-        half = max(28, (max(a - x, b - y) * 3) // 4)
-        l = max(0, cx - half)
-        t = max(0, cy - half)
-        chip = w.raw[t : cy + half, l : cx + half]
-        low, high = np.percentile(chip, [1, 99])
-        img = dv.display8(
-            dv.normalize_raw(
-                chip, w.frames[w.index]["photo"], (float(low), float(high))
-            )
-        )
-        if self.v.flip_v:
-            img = np.flipud(img)
-        if self.v.flip_h:
-            img = np.fliplr(img)
-        img = np.rot90(img, -int(self.v.rotation // 90))
-        self.preview.setPixmap(
-            QPixmap.fromImage(dv.qimage_gray(img)).scaled(
-                208, 150, Qt.KeepAspectRatio, Qt.FastTransformation
-            )
-        )
-        self.coords.setText(
-            f"X {cx}   Y {cy}   ·   GV {float(w.raw[cy,cx]):g}   ·   автоокно"
-        )
-
-    def focus(self):
-        if self.idx < 0:
-            return
-        x, y, a, b = self.items[self.idx][1]
-        v = self.v
-        v.center_x = (x + a) / 2
-        v.center_y = (y + b) / 2
-        v.set_zoom(min(3.0, min(v.width(), v.height()) / (max(a - x, b - y) + 120)))
-
-    def step(self, delta):
-        self.select(self.idx + delta)
-        self.ensure_visible()
-
-    def ensure_visible(self):
-        if self.idx < 0:
-            return
-        t = QTransform()
-        self.v.apply_transform(t)
-        if (
-            not self.v.rect()
-            .adjusted(20, 20, -20, -20)
-            .contains(self.geometry(t, self.items[self.idx][1]).center().toPoint())
-        ):
-            self.focus()
-
-    def pending(self):
-        for d in range(1, len(self.items) + 1):
-            i = (self.idx + d) % len(self.items)
-            if self.status(self.items[i][0]) == "pending":
-                self.select(i)
-                self.ensure_visible()
-                break
-
-    def decide(self, status):
-        w = self.w
-        if (
-            not self.active
-            or self.idx < 0
-            or self.token != (w.frame_token, w.hint_key)
-            or w.raw is None
-            or w.space_held
-        ):
-            return
-        try:
-            dv.verify_source(w.path, w.stamp)
-        except Exception as e:
-            w.error(e)
-            return
-        key, box = self.items[self.idx]
-        fr = w.current_record()
-        manual = key.startswith("manual:")
-        if manual and (status == "negative" or (status == "positive" and not self.klass.currentData())):
-            return
-        prev = fr.get(KEY, {})
-        rows = prev.copy()
-        if status == "pending":
-            rows.pop(key, None)
-        else:
-            rows[key] = dict(
-                mode="manual" if manual else FIELDS[self.v.mark_kind],
-                bbox=box,
-                status=status,
-                class_code=self.klass.currentData() if status == "positive" else None,
-                updated=datetime.now(timezone.utc).isoformat(),
-                version=VERSION,
-            )
-        fr[KEY] = rows
-        if not w.save_record():
-            fr[KEY] = prev
-            w.mark_dirty()
-        self.sync_keep(key)
-
-    def sync_keep(self, key):
-        self.sync()
-        for i, (k, _) in enumerate(self.items):
-            if k == key:
-                self.select(i)
-                break
-
-    def geometry(self, t, box):
-        x, y, a, b = box
-        return t.mapRect(QRectF(x, y, a - x, b - y))
-
-    def paint(self, p, t):
-        if self.v.weld_hidden:
-            return
-        p.save()
-        p.setRenderHint(p.RenderHint.Antialiasing)
-        for i, (k, box) in enumerate(self.items):
-            r = self.geometry(t, box)
-            pt = r.center()
-            s = self.status(k)
-            color = PALETTE[s]
-            radius = max(7.0, max(r.width(), r.height()) * 0.5 + 3)
-            for ink, width in [("#101721", 3.6), (color, 1.8)]:
-                p.setPen(QPen(QColor(ink), width))
-                if self.v.mark_kind == 1 and not k.startswith("manual:"):
-                    p.drawEllipse(pt, radius, radius)
-                else:
-                    p.drawRoundedRect(r.adjusted(-3, -3, 3, 3), 3, 3)
-            if s != "pending":
-                p.setPen(QPen(QColor(color), 2))
-                if s == "positive":
-                    p.drawLine(pt + QPointF(-4, 0), pt + QPointF(-1, 3))
-                    p.drawLine(pt + QPointF(-1, 3), pt + QPointF(5, -4))
-                else:
-                    for sign in (-1, 1):
-                        p.drawLine(
-                            pt + QPointF(-3, 3 * sign), pt + QPointF(3, -3 * sign)
-                        )
-            if i == self.idx:
-                p.setPen(QPen(QColor("#ffffff"), 1.4))
-                p.drawRoundedRect(r.adjusted(-8, -8, 8, 8), 5, 5)
-                if self.v.zoom < 1.4:
-                    continue
-                rect = QRectF(pt.x() - 17, r.top() - 35, 34, 21)
-                p.fillRect(rect, QColor("#ecf3fa"))
-                p.setPen(QColor("#102032"))
-                p.drawText(rect, Qt.AlignCenter, f"{i+1:02d}")
-        p.restore()
-
-    def click(self, event):
-        v = self.v
-        if (
-            not self.active
-            or v.tool != "pan"
-            or v.weld_hidden
-            or v.picking
-            or v.editing
-            or event.button() not in (Qt.LeftButton, Qt.RightButton)
-        ):
-            return False
-        t = QTransform()
-        v.apply_transform(t)
-        pt = event.position()
-        hits = []
-        for i, (_, box) in enumerate(self.items):
-            r = self.geometry(t, box)
-            dist = (pt - r.center()).manhattanLength()
-            if r.adjusted(-7, -7, 7, 7).contains(pt) or dist < 13:
-                hits.append((dist, i))
-        if not hits:
-            return False
-        if min(hits)[1] != self.idx:
-            self.select(min(hits)[1])
-        v.setFocus()
-        event.accept()
-        if event.button() == Qt.RightButton:
-            token = self.token
-            item = self.items[self.idx]
-            menu = QMenu(v)
-            actions = {
-                menu.addAction(title): s
-                for title, s in ([("Обновить класс", "positive"), ("Удалить рамку", "pending")] if item[0].startswith("manual:") else [
-                    ("✓   Подтвердить", "positive"),
-                    ("×   Отклонить подсказку", "negative"),
-                    ("Снять решение", "pending"),
-                ])
-            }
-            choice = menu.exec(event.globalPosition().toPoint())
-            menu.deleteLater()
-            if (
-                choice in actions
-                and self.token == token
-                and self.idx >= 0
-                and self.items[self.idx] == item
-            ):
-                self.decide(actions[choice])
-        return True
-
-    def export(self):
-        w = self.w
-        if not w.record or not w.save_record():
-            return
-        frames, rows = manifest(w)
-        if not rows and not any("manual_gap" in f for f in frames):
-            w.info_message("В файле нет проверенных меток.")
-            return
-        dest, _ = QFileDialog.getSaveFileName(
-            w,
-            "Новый файл разметки",
-            str(Path.home() / (w.path.stem + "_reviews.json")),
-            "JSON (*.json)",
-        )
-        if not dest:
-            return
-        w.submit(
-            export_file,
-            (dest, w.path, w.stamp, frames, rows),
-            lambda n: w.info_message(
-                f"Решений: {n}. Замеров H: {sum(1 for f in frames if 'manual_gap' in f)}. Снимки в JSON не входят."
-            ),
-            w.error,
-            background=True,
-        )
-
-
-class GVCanvas(WeldTools.Editable, cards.LineCanvas):
-    regions = None
-    marker = None
-    picking = None
-    cancelled = Signal()
-    snr_rect = None
-    placed = Signal(int, int)
-    weld_tracks = None
-    weld_width = 1.0
-    weld_hidden = False
-
-    def draw_weld(self, p, t):
-        if not self.weld_tracks or self.weld_hidden:
-            return
-        vertical, tracks = self.weld_tracks
-        p.save()
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setClipRect(t.mapRect(QRectF(0, 0, self.image.width(), self.image.height())))
-        for (u, v, r), ink in zip(tracks, ("#55f1d0", "#ffc565")):
-            path = QPainterPath()
-            for sign in (-1, 1):
-                indices = range(len(u)) if sign == -1 else reversed(range(len(u)))
-                for i in indices:
-                    x, y = float(u[i]), float(v[i] + sign * r[i] * self.weld_width)
-                    pt = t.map(QPointF(y, x) if vertical else QPointF(x, y))
-                    if sign == -1 and i == 0:
-                        path.moveTo(pt)
-                    else:
-                        path.lineTo(pt)
-            path.closeSubpath()
-            for color, size in (("#13232d", 3.1), (ink, 1.55)):
-                p.setPen(QPen(QColor(color), size))
-                p.drawPath(path)
-        p.restore()
-
-    def mousePressEvent(self, event):
-        if getattr(self, "review", None) and self.review.click(event):
-            return
-        if self.grab_band(event):
-            return
-        if self.picking and event.button() == Qt.MouseButton.RightButton:
-            self.cancelled.emit()
-            event.accept()
-            return
-        if self.picking == "SNR" and event.button() == Qt.MouseButton.LeftButton:
-            pt = self.map_raw(event.position())
-            if self.inside(pt):
-                self.placed.emit(int(pt.x()), int(pt.y()))
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if self.image is None or not (
-            self.weld_tracks
-            or (getattr(self, "review", None) and self.review.active)
-            or self.regions
-            or self.marker
-            or self.snr_rect
-        ):
-            return
-        p = QPainter(self)
-        try:
-            t = QTransform()
-            self.apply_transform(t)
-            self.draw_weld(p, t)
-            if getattr(self, "review", None) and self.review.active:
-                self.review.paint(p, t)
-            else:
-                self.extras(p, t)
-            for name, color in zip(("A", "B"), COLORS):
-                rect = (self.regions or {}).get(name)
-                if not rect:
-                    continue
-                x, y, a, b = rect
-                box = t.mapRect(QRectF(x, y, a - x, b - y))
-                p.setPen(QPen(QColor(color), 1.6))
-                p.drawRect(box)
-                positions = [
-                    QRectF(box.left(), box.top() - 21, 20, 20),
-                    QRectF(box.right() + 1, box.bottom() + 1, 20, 20),
-                    QRectF(box.left() - 21, box.bottom() + 1, 20, 20),
-                    QRectF(box.right() + 1, box.top() - 21, 20, 20),
-                ]
-                tag = next(
-                    (
-                        r
-                        for r in positions
-                        if QRectF(self.rect()).contains(r)
-                        and self.hit_line(r.center()) is None
-                    ),
-                    positions[0],
-                )
-                p.fillRect(tag, QColor(color))
-                p.setPen(QColor("#09131a"))
-                p.drawText(tag, CENTER, name)
-            if self.snr_rect:
-                x, y, width, height, value = self.snr_rect
-                box = t.mapRect(QRectF(x, y, width, height))
-                p.setPen(QPen(QColor("#ffbc57"), 1.5))
-                p.drawRect(box)
-                label = "SNR GV  " + number(value)
-                size = p.fontMetrics().horizontalAdvance(label) + 16
-                tag = QRectF(
-                    max(0, min(self.width() - size, box.left())),
-                    box.bottom() + 5,
-                    size,
-                    24,
-                )
-                if tag.bottom() > self.height():
-                    tag.moveBottom(box.top() - 5)
-                p.fillRect(tag, QColor(11, 17, 25, 230))
-                p.drawText(tag, CENTER, label)
-            if self.marker:
-                x, y = self.marker
-                pt = t.map(QPointF(x + 0.5, y + 0.5))
-                p.setRenderHint(QPainter.RenderHint.Antialiasing)
-                for col, width in (("#10151b", 4), ("#ffe082", 2)):
-                    p.setPen(QPen(QColor(col), width))
-                    p.drawEllipse(pt, 6.0, 6.0)
-        finally:
-            p.end()
-
-
-dv.ImageCanvas = GVCanvas
-
-
-class Graph(QWidget):
-    bounds = None
-    hover = Signal(int)
-
-    def __init__(self):
-        super().__init__()
-        self.setMinimumSize(310, 112)
-        self.setMouseTracking(True)
-        self.data = None
-        self.scale = 0
-        self.pos = -1
-        self.curve = None
-
-    def assign(self, data, scale):
-        self.data = data
-        self.scale = scale
-        self.pos = -1
-        self.curve = None
-        self.update()
-
-    def box(self):
-        return QRectF(75, 14, self.width() - 101, self.height() - 44)
-
-    def resizeEvent(self, event):
-        self.curve = None
-        super().resizeEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self.data is None:
-            return
-        box = self.box()
-        t = (event.position().x() - box.left()) / box.width()
-        self.pos = round(max(0, min(1, t)) * (len(self.data[0]) - 1))
-        self.hover.emit(self.pos)
-        self.update()
-
-    def leaveEvent(self, event):
-        self.pos = -1
-        self.hover.emit(-1)
-        self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        try:
-            p.fillRect(self.rect(), QColor("#0b1119"))
-            p.setPen(QColor("#a3b5ca"))
-            if self.data is None:
-                p.drawText(
-                    self.rect(), CENTER, "Проведите линию на снимке двумя щелчками"
-                )
-                return
-            d, x, y, g = self.data
-            box = self.box()
-            lo, hi = self.bounds or (float(g.min()), float(g.max()))
-            if lo == hi:
-                lo -= 0.5
-                hi += 0.5
-            px = lambda i: box.left() + box.width() * i / (len(g) - 1)
-            py = lambda v: box.bottom() - box.height() * (v - lo) / (hi - lo)
-            for i in range(3):
-                value = lo + (hi - lo) * i / 2
-                yy = py(value)
-                p.setPen(QColor("#2b3848"))
-                p.drawLine(QPointF(box.left(), yy), QPointF(box.right(), yy))
-                p.setPen(QColor("#acc0d2"))
-                p.drawText(
-                    QRectF(0, yy - 10, 69, 20),
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                    f"{value:.6g}".replace(".", ","),
-                )
-            length = d[-1] * (self.scale or 1)
-            for i in range(5 if box.width() > 480 else 3):
-                t = i / (4 if box.width() > 480 else 2)
-                xx = box.left() + t * box.width()
-                left = min(xx - 46, self.width() - 94)
-                p.drawText(
-                    QRectF(left, box.bottom() + 3, 92, 23),
-                    CENTER,
-                    number(length * t) + (" мм" if self.scale else " px"),
-                )
-            if self.curve is None:
-                self.curve = QPainterPath(QPointF(px(0), py(g[0])))
-                # Preserve local extrema when many samples share one screen column.
-                stride = max(1, int(len(g) / box.width()))
-                for i in range(0, len(g), stride):
-                    group = g[i : i + stride]
-                    for j in sorted({i + int(group.argmin()), i + int(group.argmax())}):
-                        self.curve.lineTo(px(j), py(g[j]))
-                self.curve.lineTo(px(len(g) - 1), py(g[-1]))
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            p.setPen(QPen(QColor(COLORS[0]), 1.4))
-            p.drawPath(self.curve)
-            if self.pos >= 0:
-                xx = px(self.pos)
-                p.setPen(QPen(QColor("#ffcf76"), 1.3))
-                p.drawLine(QPointF(xx, box.top()), QPointF(xx, box.bottom()))
-                p.setBrush(QColor("#ffcf76"))
-                p.drawEllipse(QPointF(xx, py(g[self.pos])), 4.0, 4.0)
-        finally:
-            p.end()
-
-
-COMPACT_STYLE = """
-QWidget {background:#121820;color:#d4deea;font-family:"Segoe UI","DejaVu Sans";font-size:12px}
-QLabel {background:transparent}
-QLabel#caption {font-size:11px;color:#90a4bb;font-weight:600; padding:4px}
-QPushButton {background:#202a37;border:1px solid #2c3949;border-radius:6px;padding:5px 8px;min-height:18px}
-QPushButton::menu-indicator {subcontrol-position:right center;right:4px}
-QPushButton:has-menu {padding-right:17px}
-QPushButton:hover, QComboBox:hover {background:#2b3848;border:1px solid #53677d}
-QPushButton#primary {background:#bb3946;border:1px solid #d34b57;font-weight:600;color:white}
-QPushButton#primary:hover {background:#d74954}
-QPushButton:checked, QPushButton[active="true"] {background:#143e42;border:1px solid #297674;color:#80ebdb}
-QPushButton:disabled {background:#171f28;color:#6b8095;border-color:#26303c}
-QMenu {background:#1b2430;border:1px solid #39475a;padding:5px}
-QMenu::item {padding:8px 26px;border-radius:4px}
-QMenu::item:selected {background:#314354}
-QMenu::separator {height:1px;background:#374658;margin:4px}
-QComboBox, QSpinBox,QDoubleSpinBox,QLineEdit {background:#10151d;border:1px solid #334153;padding:5px;border-radius:5px}
-QComboBox#section {background:#243143;color:#f2f6fa;font-size:14px;font-weight:600;padding:8px}
-QComboBox QAbstractItemView {selection-background-color:#2b565e}
-QListWidget {background:#0d1219;border:1px solid #232e3b;border-radius:7px;padding:3px}
-QListWidget::item {padding:6px 4px;border-radius:4px}
-QListWidget::item:selected {background:#233e49;color:#e2fffa;border-left:3px solid #46c2b5}
-QListWidget::item:hover {background:#283849}
-QSlider::groove:horizontal {background:#344150;height:4px}
-QSlider::sub-page:horizontal {background:#4fb9b1}
-QSlider::handle:horizontal {background:#e5f1f3;border-radius:6px;width:12px;margin:-4px 0}
-QCheckBox::indicator:checked {background:#238a83;border:1px solid #72dfce}
-QSplitter::handle {background:#202a36}
-QTabWidget::pane {border:none}
-QStatusBar {background:#10151c;color:#8da2b8}
-"""
-
-
-class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
-    def export_pdf(self):
-        import MacroRK
-        try:
-            row = self.get_current_journal_link()
-            MacroRK.show(self, row)
-        except Exception as exc:
-            self.error(str(exc) + "\nДля запуска без связи выберите строку в Архиве РК → Макрос РК.")
-
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle(
-            "RedUsersLab 1.5.4.8 · VISION · Industrial Digital Radiography"
-        )
-        self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
-        self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
-        self.gv_dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.gv_dock)
-        panel = QWidget()
-        self.gv_dock.setWidget(panel)
-        root = QHBoxLayout(panel)
-        root.setContentsMargins(8, 3, 8, 4)
-        left = QVBoxLayout()
-        root.addLayout(left, 1)
-        row = QHBoxLayout()
-        left.addLayout(row)
-        self.selector = QComboBox()
-        self.selector.setMinimumWidth(114)
-        self.selector.currentIndexChanged.connect(self.refresh_profile)
-        self.new_line = self.button("Новая линия", lambda: self.tool("line"))
-        self.csv_button = self.button("CSV", self.save_profile_csv)
-        self.copy_button = self.button("Копировать", self.copy_samples)
-        self.copy_button.setToolTip("Копировать профиль в Excel через буфер обмена")
-        self.axis = QComboBox()
-        self.axis.addItems(["Y · профиль", "Y · весь кадр", "Y · от нуля"])
-        self.axis.currentIndexChanged.connect(self.refresh_profile)
-        self.band = QComboBox()
-        self.band.addItems([f"Полоса {n} px" for n in WIDTHS])
-        self.band.setToolTip(
-            "Среднее поперёк линии. За границей кадра отсчёты пропускаются."
-        )
-        self.band.currentIndexChanged.connect(self.refresh_profile)
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        for obj in [
-            self.selector,
-            self.new_line,
-            self.csv_button,
-            self.copy_button,
-            self.axis,
-            self.band,
-            self.summary,
-        ]:
-            row.addWidget(obj)
-        row.setStretch(6, 1)
-        self.graph = Graph()
-        self.graph.setToolTip(
-            "Значения исходных пикселей вдоль линии, без интерполяции. Равномерный шаг ≤ 1 px, один пиксель может встретиться повторно."
-        )
-        left.addWidget(self.graph, 1)
-        self.readout = QLabel()
-        self.readout.setStyleSheet("color:#e3ba72")
-        left.addWidget(self.readout)
-        self.graph.hover.connect(self.inspect_sample)
-        self.side = QTabWidget()
-        self.side.setMinimumWidth(370)
-        self.side.setMaximumWidth(440)
-        root.addWidget(self.side)
-        contrast_page = QWidget()
-        self.side.addTab(contrast_page, "Контраст A / B")
-        layout = QVBoxLayout(contrast_page)
-        self.a_button = self.button("A · Объект", lambda: self.pick("A"))
-        self.b_button = self.button("B · Фон", lambda: self.pick("B"))
-        self.clear_button = self.button("Сброс A/B", self.clear_regions)
-        self.row(layout, self.a_button, self.b_button, self.clear_button)
-        self.stats_labels = {}
-        for name, color in zip(("A", "B"), COLORS):
-            label = QLabel()
-            label.setStyleSheet("color:" + color)
-            self.stats_labels[name] = label
-            layout.addWidget(label)
-        self.result = self.label()
-        self.result.setTextFormat(Qt.TextFormat.PlainText)
-        self.result.setStyleSheet("background:#202d39;padding:6px;font-weight:bold")
-        layout.addWidget(self.result)
-        layout.addWidget(
-            self.label(
-                "Контраст = |ΔGV| / |среднее B| × 100 %. CNR = |ΔGV| / σ фона B. Используются все пиксели B. Без нормирования."
-            )
-        )
-        layout.addStretch()
-        filters = QWidget()
-        self.side.addTab(filters, "Изображение")
-        fl = QVBoxLayout(filters)
-        self.filter_mode = QComboBox()
-        self.filter_mode.addItems(FILTERS)
-        self.strength = QSlider(Qt.Orientation.Horizontal)
-        self.strength.setRange(0, 100)
-        self.strength.setValue(60)
-        self.amount = QLabel("40 %")
-        fl.addWidget(self.filter_mode)
-        self.row(fl, QLabel("Сила"), self.strength, self.amount)
-        self.reset_filter = self.button(
-            "Отключить усиление", lambda: self.filter_mode.setCurrentIndex(0)
-        )
-        self.row(fl, self.reset_filter, self.button("Сравнение", self.toggle_compare))
-        fl.addWidget(
-            self.label(
-                "Режимы шва используют исходные GV. Возможны ореолы и усиление шума. Сверяйте с оригиналом, удерживая пробел на снимке."
-            )
-        )
-        fl.addStretch()
-        self.snr_page = QWidget()
-        self.side.addTab(self.snr_page, "SNR")
-        options = QVBoxLayout(self.snr_page)
-        self.size_box = QComboBox()
-        self.size_box.addItems([f"{w} × {h} px" for w, h in SIZES])
-        self.choose_snr = self.button("Указать центр", self.start_snr)
-        self.row(
-            options,
-            self.size_box,
-            self.choose_snr,
-            self.button("Сброс", self.clear_snr),
-        )
-        self.sx = QSpinBox()
-        self.sy = QSpinBox()
-        self.row(
-            options,
-            QLabel("X₀"),
-            self.sx,
-            QLabel("Y₀"),
-            self.sy,
-            self.button("Замер", self.measure),
-        )
-        self.snr_info = self.label()
-        self.snr_info.setStyleSheet("background:#202d39;color:#ffcf76;padding:5px")
-        options.addWidget(self.snr_info)
-        options.addWidget(
-            self.label(
-                "X₀, Y₀ — левый верхний пиксель в исходном кадре, от 0. GV без линеаризации. Не для нормативной оценки."
-            )
-        )
-        options.addStretch()
-        self.view.placed.connect(self.place_snr)
-        self.size_box.currentIndexChanged.connect(self.size_changed)
-        for spin in (self.sx, self.sy):
-            spin.setKeyboardTracking(False)
-            spin.valueChanged.connect(self.measure)
-        self.side.currentChanged.connect(self.sync_snr)
-        self.filter_mode.currentIndexChanged.connect(self.filter_changed)
-        self.strength.valueChanged.connect(self.filter_changed)
-        self.gv_button = QPushButton("Профиль GV  ·  Ctrl+G")
-        self.gv_button.setCheckable(True)
-        self.gv_button.setStyleSheet(
-            "QPushButton:checked{background:#155955;border-color:#44d7c6}"
-        )
-        self.centralWidget().layout().itemAt(0).layout().insertWidget(4, self.gv_button)
-        self.gv_button.clicked.connect(
-            lambda: self.gv_dock.setVisible(self.gv_button.isChecked())
-        )
-        shortcut = QShortcut(QKeySequence("Ctrl+G"), self)
-        shortcut.activated.connect(self.gv_button.click)
-        self.shortcuts.append(shortcut)
-        self.view.cancelled.connect(lambda: self.tool("pan"))
-        self.side.currentChanged.connect(lambda: self.cancel_pick())
-        self.gv_dock.visibilityChanged.connect(self.visibility)
-        self.gv_dock.hide()
-        self.sync_gv()
-
-        self.compact_ui()
-        self.gap_label = self.label()
-        self.gap_button = self.button("H · Последняя линия", self.gap_measure)
-        self.gap_reset = self.button("Сброс H", self.gap_clear)
-        area = self.tabs.widget(1).widget().layout()
-        group = QVBoxLayout()
-        group.addWidget(QLabel("ТЕПЛОВОЙ ЗАЗОР"))
-        self.row(group, self.gap_button, self.gap_reset)
-        group.addWidget(self.gap_label)
-        area.insertLayout(0, group)
-        self.gap_sync()
-        hot = QShortcut(QKeySequence("Ctrl+Alt+V"), self)
-        hot.activated.connect(self.vision_preset)
-        self.shortcuts.append(hot)
-
-    def compact_ui(self):
-        from PySide6.QtWidgets import QMenu
-        from PySide6.QtGui import QIcon, QPixmap
-        from PySide6.QtSvg import QSvgRenderer
-
-        def icon(path, color="#c6d5e5"):
-            svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" stroke="{color}" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-            pix = QPixmap(36, 36)
-            pix.fill(Qt.GlobalColor.transparent)
-            with QPainter(pix) as painter:
-                QSvgRenderer(svg.encode()).render(painter)
-            pix.setDevicePixelRatio(2)
-            return QIcon(pix)
-
-        def group(title, entries):
-            btn = QPushButton(title)
-            menu = QMenu(btn)
-            btn.setMenu(menu)
-            for name, fn in entries:
-                if not name:
-                    menu.addSeparator()
-                else:
-                    menu.addAction(name).triggered.connect(
-                        lambda checked=False, f=fn: f()
-                    )
-            return btn
-
-        def take(layout):
-            widgets = []
-            while layout.count():
-                obj = layout.takeAt(0).widget()
-                if obj is not None:
-                    obj.hide()
-                    widgets.append(obj)
-            return widgets
-
-        def add(layout, *widgets):
-            for widget in widgets:
-                layout.addWidget(widget)
-                widget.show()
-
-        self.setStyleSheet(COMPACT_STYLE)
-        main = self.centralWidget().layout()
-        head = main.itemAt(0).layout()
-        bar = main.takeAt(1).layout()
-        buttons = take(bar)
-        logo = take(head)[0]
-        logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.8 VISION · RK2</span>'
-        )
-        head.setSpacing(6)
-        head.setContentsMargins(5, 3, 5, 5)
-        opening = group(
-            "Открыть",
-            [
-                ("Файлы DCM    Ctrl+O", self.open_files),
-                ("Папки DCM и подпапки", self.open_folder),
-                ("", None),
-                ("Запустить автоимпорт", self.start_watch),
-                ("Остановить автоимпорт", self.stop_watch),
-            ],
-        )
-        opening.setObjectName("primary")
-        opening.setIcon(icon("M2 19V5h7l3 3h9v3M2 19h17l3-8H5z", "#ffffff"))
-        archive_btn = buttons[0]
-        archive_btn.setIcon(icon("M3 4h18v5H3z M5 9v11h14V9 M10 13h4"))
-        self.cards_button.setText("Дефекты")
-        self.cards_button.setIcon(icon("M4 5h16v15H4z M8 10h8M8 15h5"))
-        self.gv_button.setText("Профиль GV")
-        self.gv_button.setIcon(icon("M2 12h5l3-8 4 16 3-8h5", "#5de0cc"))
-        for b, key in [
-            (archive_btn, "Ctrl+J"),
-            (self.cards_button, "Ctrl+K"),
-            (self.gv_button, "Ctrl+G"),
-        ]:
-            b.setStyleSheet("")
-            b.setToolTip(key)
-        view = group(
-            "Вид",
-            [
-                ("Вписать    F4", self.fit_view),
-                ("Масштаб 1:1", lambda: self.view.set_zoom(1)),
-                ("Лента экспозиций", self.toggle_strip),
-                ("Сравнение с оригиналом", self.toggle_compare),
-                ("", None),
-                ("Боковые панели    Tab", self.toggle_panels),
-                ("Полный экран    F11", self.fullscreen),
-            ],
-        )
-        vm = view.menu()
-        for name, obj in [
-            ("Сохранять масштаб", self.keep_view),
-            ("Плавное увеличение", self.smooth),
-            ("Лупа    L", self.lens),
-        ]:
-            obj.hide()
-            action = vm.addAction(name)
-            action.setCheckable(True)
-            action.setChecked(obj.isChecked())
-            action.toggled.connect(obj.setChecked)
-            obj.toggled.connect(action.setChecked)
-        zoom = vm.addMenu("Увеличение лупы")
-        for factor in ("2", "4", "8", "16"):
-            zoom.addAction(factor + "×").triggered.connect(
-                lambda checked=False, f=factor: self.lens_factor.setCurrentText(f)
-            )
-        more = group(
-            "Ещё",
-            [
-                ("Анализ контраста    F3", self.analyze),
-                ("Диагностика    Ctrl+D", self.export_diagnostic),
-                ("", None),
-                ("Сохранить карточку    Ctrl+S", self.save_record),
-                ("Макрос РК    Ctrl+P", self.export_pdf),
-                ("Отчёт по измерениям", super().export_pdf),
-            ],
-        )
-        logo.setToolTip("RedUsersLab · by Алексей Ефесов")
-        add(head, logo)
-        head.addSpacing(15)
-        add(head, opening, archive_btn, self.cards_button, self.gv_button)
-        head.addStretch()
-        credit = QLabel("© Алексей Ефесов")
-        credit.setStyleSheet("color:#9baec3;font-size:12px;padding-right:10px")
-        add(head, credit, view, more)
-        left = self.left_panel.layout()
-        left.setSpacing(6)
-        left.itemAt(0).widget().setText("СНИМКИ")
-        for j in (0, 2):
-            left.itemAt(j).widget().setObjectName("caption")
-        left.setStretch(1, 1)
-        left.setStretch(3, 4)
-        self.files.setMinimumHeight(43)
-        self.watch_status.setWordWrap(True)
-        self.watch_status.setStyleSheet("color:#8294a9;font-size:11px")
-        left.addWidget(self.watch_status)
-        self.watch_status.show()
-        self.source_info.hide()
-        details = QPushButton("Параметры снимка")
-        details.clicked.connect(
-            lambda: self.info_message(self.source_info.text() or "Откройте снимок")
-        )
-        left.insertWidget(left.indexOf(self.source_info), details)
-        nav = left.itemAt(4).layout()
-        for j, path in enumerate(("M15 5l-7 7 7 7", "M9 5l7 7-7 7")):
-            b = nav.itemAt(j).widget()
-            b.setIcon(icon(path))
-            b.setText("")
-            b.setFixedWidth(33)
-            b.setToolTip(("Предыдущая", "Следующая")[j] + " экспозиция")
-        nav.itemAt(2).widget().setText("К непросмотр.")
-        center = self.compare_splitter.parentWidget().layout()
-        tools = center.itemAt(3).layout()
-        old = take(tools)
-        take(center.takeAt(4).layout())
-        self.pointer_buttons = dict(zip(("pan", "line", "roi", "annotation"), old[:4]))
-        for btn, path in zip(
-            old[:4],
-            (
-                "M12 2v20M2 12h20M9 5l3-3 3 3M5 9l-3 3 3 3M19 9l3 3-3 3M9 19l3 3 3-3",
-                "M3 16L16 3l5 5L8 21z M7 12l3 3M11 8l2 2M15 4l3 3",
-                "M3 9V4h5M16 4h5v5M3 15v5h5M16 20h5v-5",
-                "M3 4h12l6 6-11 11-7-7zM8 9h1",
-            ),
-        ):
-            btn.setIcon(icon(path))
-        old[0].setText("Рука")
-        orientation = group(
-            "Поворот",
-            [
-                ("Влево на 90°", lambda: self.rotate(-90)),
-                ("Вправо на 90°", lambda: self.rotate(90)),
-                ("Отразить по вертикали", lambda: self.flip("flip_v")),
-                ("Отразить по горизонтали", lambda: self.flip("flip_h")),
-                ("Сброс ориентации", self.reset_orientation),
-            ],
-        )
-        tools.setSpacing(4)
-        tools.addStretch()
-        add(tools, *old[:4], self.line_button, orientation)
-        tools.addStretch()
-        self.tool("pan")
-        self.cursor_label.setStyleSheet("color:#98afc4;padding:5px")
-        self.title_label.setStyleSheet(
-            "color:#c7d4e4;font-weight:600;padding:7px;background:#171e28"
-        )
-        self.tabs.tabBar().hide()
-        self.section = QComboBox()
-        self.section.setObjectName("section")
-        self.section.addItems([self.tabs.tabText(i) for i in range(self.tabs.count())])
-        self.section.currentIndexChanged.connect(self.tabs.setCurrentIndex)
-        self.tabs.currentChanged.connect(self.section.setCurrentIndex)
-        self.section.setCurrentIndex(self.tabs.currentIndex())
-        self.inspector = QWidget()
-        panel = QVBoxLayout(self.inspector)
-        panel.setContentsMargins(4, 4, 4, 4)
-        panel.addWidget(self.section)
-        self.splitter.replaceWidget(2, self.inspector)
-        panel.addWidget(self.tabs)
-        self.tabs.show()
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setSizes([206, 1040, 294])
-        for i in range(3):
-            self.splitter.setStretchFactor(i, int(i == 1))
-        proc = self.tabs.widget(0).widget().layout()
-        grid = proc.takeAt(1).layout()
-        take(grid)
-        presets = group(
-            "Все профили",
-            [(n, lambda key=n: self.apply_profile(key)) for n in dv.PROFILES],
-        )
-        quick = QHBoxLayout()
-        quick.setSpacing(4)
-        for key in ("Оригинал", "PRO"):
-            quick.addWidget(self.button(key, lambda n=key: self.apply_profile(n)))
-        quick.addWidget(presets)
-        proc.insertLayout(1, quick)
-        proc.insertWidget(0, QLabel("Режим обработки"))
-        advanced = QPushButton("Тонкая настройка")
-        advanced.setCheckable(True)
-        for i in range(5, 10):
-            slider, spin = list(self.controls.values())[i]
-            for obj in (proc.itemAt(4 + 2 * i).widget(), slider, spin):
-                obj.hide()
-                advanced.toggled.connect(obj.setVisible)
-        for i in range(24, proc.count()):
-            item = proc.itemAt(i)
-            extras = (
-                [item.widget()]
-                if item.widget()
-                else (
-                    [
-                        item.layout().itemAt(j).widget()
-                        for j in range(item.layout().count())
-                    ]
-                    if item.layout()
-                    else []
-                )
-            )
-            for obj in extras:
-                if obj:
-                    obj.hide()
-                    advanced.toggled.connect(obj.setVisible)
-        advanced.setText("Расширенные настройки")
-        proc.insertWidget(14, advanced)
-        self.focus_mode = QComboBox()
-        self.focus_mode.addItems(FILTERS)
-        self.focus_mode.setToolTip(
-            "Ctrl+E — включить или отключить усиление текущего кадра. Пробел на снимке — оригинал."
-        )
-        self.focus_power = QSlider(Qt.Orientation.Horizontal)
-        self.focus_power.setRange(0, 100)
-        self.focus_level = QLabel()
-        self.focus_button = self.button("Шов  ·  Ctrl+E", self.toggle_focus)
-        self.focus_button.setToolTip(
-            "Вернуть предыдущую обработку без дополнительного фильтра"
-        )
-        self.focus_mode.activated.connect(self.select_focus)
-        self.focus_power.valueChanged.connect(self.strength.setValue)
-        focus_row = QHBoxLayout()
-        focus_row.addWidget(self.focus_button)
-        focus_row.addWidget(self.focus_mode, 1)
-        proc.insertLayout(3, focus_row)
-        power = QHBoxLayout()
-        self.vision_button = self.button("VISION", self.vision_preset)
-        self.vision_button.setToolTip("PRO + VISION 65 % · Ctrl+Alt+V. Сбрасывает ручное окно текущего кадра.")
-        self.vision_button.setStyleSheet("color:#52e5cf;font-weight:600")
-        power.addWidget(self.vision_button)
-        power.addWidget(self.focus_power, 1)
-        power.addWidget(self.focus_level)
-        proc.insertLayout(4, power)
-        shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
-        shortcut.activated.connect(self.toggle_focus)
-        self.shortcuts.append(shortcut)
-        quiet = QHBoxLayout()
-        self.quiet_button = QPushButton("Зерно ↓")
-        self.quiet_button.setCheckable(True)
-        self.quiet_button.setToolTip(
-            "Ctrl+Shift+N — адаптивное подавление зерна. Слабые детали могут сгладиться. Для сверки удерживайте пробел на снимке."
-        )
-        self.quiet_power = QSlider(Qt.Orientation.Horizontal)
-        self.quiet_power.setRange(1, 100)
-        self.quiet_value = QLabel()
-        self.quiet_power.setToolTip(
-            "Сила дополнительного фильтра. Работает отдельно от шумоподавления профиля."
-        )
-        for item in (self.quiet_button, self.quiet_power, self.quiet_value):
-            quiet.addWidget(item)
-        proc.insertLayout(5, quiet)
-        self.weld_job = None
-        self.weld_generation = 0
-        self.weld_button = QPushButton("Автошов")
-        self.weld_button.setCheckable(True)
-        self.weld_button.setToolTip(
-            "Ctrl+W — искать область шва при смене кадра. Контур ориентировочный. Пробел на снимке скрывает его."
-        )
-        self.band_width = QSpinBox()
-        self.band_width.setRange(50, 180)
-        self.band_width.setSingleStep(5)
-        self.band_width.setValue(100)
-        self.band_width.setSuffix(" %")
-        self.band_width.setToolTip(
-            "Ширина зоны относительно расчётной. 100 % — исходная ширина."
-        )
-        self.band_width.setEnabled(False)
-        self.band_width.valueChanged.connect(self.change_band)
-        self.weld_button.toggled.connect(self.search_weld)
-        self.weld_note = self.label("Ориентировочная область шва")
-        self.weld_note.setStyleSheet("color:#77dbc8;font-size:11px")
-        self.weld_note.hide()
-        controls = QHBoxLayout()
-        controls.addWidget(self.weld_button, 1)
-        self.jump_weld = self.button("К шву", self.fit_weld)
-        self.jump_weld.setToolTip(
-            "Увеличить область шва · Ctrl+Shift+W. F4 — весь кадр"
-        )
-        self.jump_weld.setEnabled(False)
-        jump = QShortcut(QKeySequence("Ctrl+Shift+W"), self)
-        jump.activated.connect(self.fit_weld)
-        self.shortcuts.append(jump)
-        controls.addWidget(self.jump_weld)
-        controls.addWidget(self.band_width)
-        proc.insertLayout(6, controls)
-        proc.insertWidget(7, self.weld_note)
-        self.setup_bands(proc)
-        self.review = Review(self, head, icon)
-        self.ai_button = self.button("AI · Центр", self.open_ai)
-        self.ai_button.setToolTip("Статистика и выборки по архиву · Ctrl+Shift+A")
-        self.ai_button.setStyleSheet("color:#66e2c6;background:#173334;border:1px solid #296661")
-        head.insertWidget(head.indexOf(self.review.toggle)+1,self.ai_button)
-        ai_key = QShortcut(QKeySequence("Ctrl+Shift+A"), self)
-        ai_key.activated.connect(self.open_ai)
-        self.shortcuts.append(ai_key)
-        self.options.layout().addWidget(
-            self.button("Заменить контур по ROI", self.use_box)
-        )
-        seam_key = QShortcut(QKeySequence("Ctrl+W"), self)
-        seam_key.activated.connect(self.weld_button.click)
-        self.shortcuts.append(seam_key)
-
-        self.quiet_button.toggled.connect(self.quiet_changed)
-        self.quiet_power.valueChanged.connect(self.quiet_changed)
-        key = QShortcut(QKeySequence("Ctrl+Shift+N"), self)
-        key.activated.connect(self.quiet_button.click)
-        self.shortcuts.append(key)
-        self.sync_focus()
-        proc.setSpacing(5)
-        self.statusBar().showMessage(
-            "Ctrl+O   Открыть снимок      ·      Tab   Скрыть панели      ·      F11   Полный экран"
-        )
-
-    def apply_orientation(self):
-        super().apply_orientation()
-        if hasattr(self, "review") and self.review.active and self.review.idx >= 0:
-            self.review.select(self.review.idx)
-
-    def toggle_panels(self):
-        visible = self.left_panel.isHidden()
-        self.left_panel.setVisible(visible)
-        self.tabs.setVisible(visible and not self.review.active)
-        self.inspector.setVisible(visible)
-
-    def vision_preset(self):
-        if self.raw is None:
-            return
-        self.apply_profile("PRO")
-        self.quiet_button.setChecked(False)
-        self.strength.setValue(65)
-        self.filter_mode.setCurrentIndex(6)
-        self.view.setFocus()
-
-    def gap_sync(self):
-        if not hasattr(self, "gap_label"):
-            return
-        fr = self.current_record() if self.raw is not None else None
-        gap = (fr or {}).get("thermal_gap")
-        self.gap_reset.setEnabled(bool(gap))
-        self.gap_button.setEnabled(bool(fr and fr["lines"]))
-        msg = "Проведите линию поперёк зазора и проверьте масштаб объекта."
-        if gap:
-            msg = gap_text(gap)
-            if gap["scale"] != self.scale.value() or gap["line"] not in fr["lines"]:
-                msg += "\nЛиния или масштаб изменены. Измерьте повторно."
-        self.gap_label.setText(msg)
-
-    def gap_measure(self, index=-1):
-        fr = self.current_record()
-        if self.raw is None or not fr or not fr["lines"]:
-            return
-        scale = self.scale.value()
-        if not scale:
-            self.info_message("Сначала откалибруйте масштаб объекта по мернику.")
-            return
-        gap = gap_value(fr["lines"][index], scale)
-        if not gap:
-            self.info_message("Проверьте длину линии и масштаб.")
-            return
-        prompt = gap_text(gap) + "\n\nПодтвердите масштаб в плоскости объекта и применимость диапазона. Сохранить H для этой экспозиции?"
-        if fr.get("thermal_gap"):
-            prompt += "\nПрежняя запись H будет заменена."
-        if QMessageBox.question(self, "Тепловой зазор", prompt,
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            return
-        if fr is self.current_record() and gap["line"] in fr["lines"] and scale == self.scale.value():
-            fr["thermal_gap"] = gap
-            self.gap_sync()
-            self.mark_dirty()
-            self.tabs.setCurrentIndex(1)
-
-    def gap_clear(self):
-        fr = self.current_record()
-        if fr and fr.get("thermal_gap") and QMessageBox.question(
-                self, "Тепловой зазор", "Удалить запись H этой экспозиции?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
-            fr.pop("thermal_gap", None)
-            self.gap_sync()
-            self.mark_dirty()
-
-    def populate_lines(self, menu, hit):
-        super().populate_lines(menu, hit)
-        if hit is None:
-            return
-        token = self.frame_token
-
-        def choose(index):
-            if token != self.frame_token:
-                return
-            self.gv_dock.show()
-            self.selector.setCurrentIndex(hit)
-            self.band.setCurrentIndex(index)
-
-        menu.addSeparator()
-        line = list(self.current_record()["lines"][hit])
-        def measure_selected():
-            if token == self.frame_token and hit < len(self.current_record()["lines"]) and self.current_record()["lines"][hit] == line:
-                self.gap_measure(hit)
-        menu.addAction("H · Тепловой зазор").triggered.connect(measure_selected)
-        for i, width in enumerate(WIDTHS):
-            action = menu.addAction(f"Профиль GV · {width} px")
-            action.triggered.connect(lambda checked=False, j=i: choose(j))
-
-    def start_snr(self):
-        if self.raw is None:
-            return
-        self.tool("roi")
-        self.view.picking = "SNR"
-        self.choose_snr.setText("Щёлкните…")
-        self.statusBar().showMessage(
-            "Щёлкните по центру области SNR. Правая кнопка отменяет выбор."
-        )
-
-    def set_xy(self, x, y):
-        w, h = SIZES[self.size_box.currentIndex()]
-        for spin, value, limit in (
-            (self.sx, x, self.raw.shape[1] - w),
-            (self.sy, y, self.raw.shape[0] - h),
-        ):
-            spin.blockSignals(True)
-            spin.setRange(0, max(0, limit))
-            spin.setValue(value)
-            spin.blockSignals(False)
-
-    def size_changed(self, *args):
-        if self.raw is None:
-            return
-        old = self.view.snr_rect
-        if old:
-            self.place_snr(old[0] + old[2] // 2, old[1] + old[3] // 2)
-        else:
-            self.set_xy(self.sx.value(), self.sy.value())
-
-    def place_snr(self, x, y):
-        if self.raw is None:
-            return
-        w, h = SIZES[self.size_box.currentIndex()]
-        self.set_xy(x - w // 2, y - h // 2)
-        self.measure()
-
-    def measure(self, *args):
-        if self.raw is None:
-            return
-        self.cancel_pick()
-        fr = self.current_record()
-        x, y = self.sx.value(), self.sy.value()
-        w, h = SIZES[self.size_box.currentIndex()]
-        if w > self.raw.shape[1] or h > self.raw.shape[0]:
-            self.view.snr_rect = None
-            self.view.update()
-            self.snr_info.setText("Кадр меньше выбранного окна")
-            return
-        fr["gv_snr"] = [x, y, w, h]
-        self.mark_dirty()
-        self.sync_snr()
-
-    def clear_snr(self):
-        self.cancel_pick()
-        fr = self.current_record()
-        if fr is not None:
-            fr.pop("gv_snr", None)
-            self.mark_dirty()
-        self.sync_snr()
-
-    def sync_snr(self, *args):
-        self.view.snr_rect = None
-        self.view.update()
-        self.snr_info.setText("Выберите размер и укажите центр или координаты.")
-        if (
-            self.raw is None
-            or not self.gv_dock.isVisible()
-            or self.side.currentWidget() != self.snr_page
-        ):
-            return
-        rect = self.current_record().get("gv_snr")
-        if not rect:
-            self.set_xy(0, 0)
-            return
-        x, y, w, h = rect
-        try:
-            m, s, r, med = snr_raw(self.raw, x, y, w, h)
-        except ValueError as exc:
-            self.snr_info.setText(str(exc))
-            return
-        self.size_box.blockSignals(True)
-        self.size_box.setCurrentIndex(SIZES.index((w, h)))
-        self.size_box.blockSignals(False)
-        self.set_xy(x, y)
-        self.view.snr_rect = (x, y, w, h, r)
-        self.snr_info.setText(
-            f"GV {number(m)}    σ {number(s)}\nSNR GV {number(r)}    Медиана по линиям {number(med)}"
-        )
-        self.snr_info.setToolTip(
-            "Среднее / σ по всем пикселям и медиана отношений по короткой стороне. σ с делителем N. При нулевой σ показано тире."
-        )
-
-    def visibility(self, visible):
-        self.gv_button.setChecked(visible)
-        if not visible:
-            self.cancel_pick()
-        self.sync_gv()
-
-    def cancel_pick(self):
-        if self.view.picking:
-            self.tool("pan")
-
-    def tool(self, name):
-        if getattr(self.view, "picking", None) == "manual":
-            self.review.add_box.setText("+  Обвести вручную")
-        self.view.picking = None
-        if hasattr(self, "choose_snr"):
-            self.choose_snr.setText("Указать центр")
-        super().tool(name)
-        for key, btn in getattr(self, "pointer_buttons", {}).items():
-            btn.setProperty("active", name == key)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
-            btn.update()
-        if hasattr(self, "a_button"):
-            self.a_button.setText("A · Объект")
-            self.b_button.setText("B · Фон")
-
-    def pick(self, name):
-        if self.raw is None:
-            return
-        self.tool("roi")
-        self.view.picking = name
-        (self.a_button if name == "A" else self.b_button).setText(name + " · Выделите…")
-        self.statusBar().showMessage(
-            "Выделите прямоугольник "
-            + name
-            + " на снимке. Правый клик отменяет выделение."
-        )
-
-    def on_selection(self, kind, data):
-        if kind == "roi" and self.view.picking == "manual":
-            self.review.finish_manual(data)
-            return
-        if kind == "roi" and self.view.picking:
-            fr = self.current_record()
-            if fr is not None and self.raw is not None:
-                fr.setdefault("gv_regions", {})[self.view.picking] = list(data)
-                self.mark_dirty()
-            self.tool("pan")
-            self.refresh_regions()
-            return
-        tab = self.tabs.currentIndex()
-        super().on_selection(kind, data)
-        if kind == "line" and self.gv_dock.isVisible():
-            self.tabs.setCurrentIndex(tab)
-            self.selector.setCurrentIndex(self.selector.count() - 1)
-
-    def fit_weld(self):
-        view = self.view
-        if not view.weld_tracks or view.image is None:
-            return
-        vertical, tracks = view.weld_tracks
-        x0 = min(float(u.min()) for u, v, r in tracks)
-        x1 = max(float(u.max()) for u, v, r in tracks)
-        y0 = min(float((v - r * view.weld_width).min()) for u, v, r in tracks)
-        y1 = max(float((v + r * view.weld_width).max()) for u, v, r in tracks)
-        if vertical:
-            x0, y0, x1, y1 = y0, x0, y1, x1
-        view.center_x = (x0 + x1) / 2
-        view.center_y = (y0 + y1) / 2
-        dx, dy = max(1, x1 - x0), max(1, y1 - y0)
-        if view.rotation % 180:
-            dx, dy = dy, dx
-        view.set_zoom(0.84 * min(view.width() / dx, view.height() / dy))
-        view.setFocus()
-
-    def change_band(self, value):
-        self.view.weld_width = value / 100.0
-        if self.view.weld_tracks and self.raw is not None:
-            self.current_record()["weld_pct"] = value
-            self.mark_dirty()
-            self.changed_shape()
-        self.view.update()
-
-    def reset_weld(self):
-        self.edit_band.setChecked(False)
-        self.edits.clear()
-        self.options.hide()
-        self.view.drag_band = None
-        self.weld_generation += 1
-        if self.weld_job is not None:
-            self.weld_job.cancel()
-            self.weld_job = None
-        self.jump_weld.setEnabled(False)
-        self.view.weld_tracks = None
-        self.find_hints()
-        self.view.update()
-        self.band_width.setEnabled(False)
-        self.weld_note.setVisible(self.weld_button.isChecked())
-        self.weld_note.setText("Ожидание снимка")
-
-    def search_weld(self, *args):
-        self.reset_weld()
-        if self.raw is not None and self.inside_only.isChecked():
-            self.render_band()
-        if self.raw is None or not self.weld_button.isChecked():
-            return
-        fr = self.current_record()
-        self.band_width.setValue(fr.get("weld_pct", 100))
-        key = (self.frame_token, self.weld_generation)
-        self.weld_note.setText("Поиск по исходным GV…")
-
-        def finish(result, message=None):
-            if key != (self.frame_token, self.weld_generation):
-                return
-            self.weld_job = None
-            self.view.weld_tracks = WeldTools.arrays(result)
-            self.ready_shape()
-            self.view.weld_hidden = self.space_held
-            self.view.update()
-            self.jump_weld.setEnabled(result is not None)
-            self.band_width.setEnabled(result is not None)
-            if result is None:
-                self.weld_note.setText(
-                    message or "Шов не найден уверенно. Проверьте кадр вручную."
-                )
-            else:
-                self.weld_note.setText(f"Зон: {len(result[1])}  ·  Проверьте контуры")
-
-            if result is None:
-                self.review.sync()
-
-        if fr.get("manual_weld"):
-            finish(fr["manual_weld"])
-            self.weld_note.setText("Ручные границы · сохранены для кадра")
-            return
-        self.weld_job = self.submit(
-            WeldRegion.locate,
-            (self.raw, self.frames[self.index]["photo"]),
-            finish,
-            lambda reason: finish(None, "Ошибка поиска: " + reason),
-            background=True,
-        )
-
-    def open_ai(self):
-        if not self.save_record():
-            return
-        dialog = AICenter.Center(self)
-        dialog.exec()
-        row = dialog.target
-        dialog.deleteLater()
-        if row:
-            self.open_ai_row(row)
-
-    def open_ai_row(self,row):
-        if self.review.active:
-            self.review.toggle.click()
-        token = self.file_token
-        self.add_files([row["path"]],True)
-        if self.file_token != token and self.stamp == row["stamp"]:
-            self.ai_pending = (self.file_token,row)
-
-    def focus_ai_row(self, token, frame_token, row):
-        if (token,frame_token) != (self.file_token,self.frame_token) or self.raw is None:
-            return
-        if row["exposure"] != self.index+1:
-            self.ai_pending = (token,row)
-            self.exposures.setCurrentRow(row["exposure"]-1)
-            return
-        if row["box"]:
-            self.review.toggle.setChecked(True)
-            self.review.mode.setCurrentIndex(FIELDS.index(row["mode"]) if row["mode"] in FIELDS else 0)
-            self.review.sync_keep(row["key"])
-            if self.review.idx >= 0 and self.review.items[self.review.idx][0] == row["key"]:
-                self.review.focus()
-            else:
-                self.statusBar().showMessage("Состав меток изменился. Обновите центр AI.")
-
-    def update_source_info(self):
-        super().update_source_info()
-        self.search_weld()
-        pending = getattr(self,"ai_pending",None)
-        self.ai_pending = None
-        if pending and pending[0] == self.file_token:
-            token, row = pending
-            frame = self.frame_token
-            QTimer.singleShot(0,lambda:self.focus_ai_row(token,frame,row))
-
-    def refresh_image(self):
-        self.view.weld_hidden = self.space_held
-        super().refresh_image()
-
-    def select_file(self, *args):
-        self.cancel_pick()
-        token = self.file_token
-        super().select_file(*args)
-        if token != self.file_token:
-            self.reset_weld()
-        self.sync_gv()
-
-    def select_frame(self, index):
-        self.cancel_pick()
-        token = self.frame_token
-        super().select_frame(index)
-        if token != self.frame_token:
-            self.reset_weld()
-        self.sync_gv()
-
-    def update_measurements(self):
-        super().update_measurements()
-        self.sync_gv()
-
-    def sync_gv(self):
-        self.gap_sync()
-        if not hasattr(self, "gv_button"):
-            return
-        fr = self.current_record()
-        ready = self.raw is not None and fr is not None
-        for widget in (self.side, self.new_line, self.selector):
-            widget.setEnabled(ready)
-        for control, value in (
-            (self.filter_mode, fr.get("gv_filter", 0) if ready else 0),
-            (self.strength, fr.get("gv_strength", 60) if ready else 60),
-        ):
-            control.blockSignals(True)
-            if control is self.filter_mode:
-                control.setCurrentIndex(value)
-            else:
-                control.setValue(value)
-            control.blockSignals(False)
-        self.amount.setText(f"{self.strength.value()} %")
-        self.strength.setEnabled(self.filter_mode.currentIndex() > 0)
-        self.sync_focus()
-        old = self.selector.currentData()
-        self.selector.blockSignals(True)
-        self.selector.clear()
-        if ready and self.gv_dock.isVisible():
-            for i, line in enumerate(fr["lines"], 1):
-                self.selector.addItem(f"Линия № {i}", tuple(line))
-            idx = next(
-                (i for i, line in enumerate(fr["lines"]) if tuple(line) == old),
-                self.selector.count() - 1,
-            )
-            self.selector.setCurrentIndex(idx)
-        self.selector.blockSignals(False)
-        self.sync_snr()
-        self.refresh_profile()
-        self.refresh_regions()
-
-    def refresh_profile(self, *args):
-        self.view.marker = None
-        self.view.update()
-        self.csv_button.setEnabled(False)
-        self.copy_button.setEnabled(False)
-        self.graph.bounds = None
-        self.graph.assign(None, 0)
-        self.readout.setText(
-            "GV до обработки · Шаг вдоль линии до 1 px. Повторные пиксели возможны."
-        )
-        self.summary.setText("Выберите снимок" if self.raw is None else "Нужна линия")
-        if self.raw is None or self.selector.currentIndex() < 0:
-            return
-        try:
-            data = profile(
-                self.raw, self.selector.currentData(), WIDTHS[self.band.currentIndex()]
-            )
-        except ValueError as exc:
-            self.summary.setText(str(exc))
-            return
-        if self.axis.currentIndex() == 1:
-            self.graph.bounds = tuple(self.stats[:2])
-        elif self.axis.currentIndex() == 2:
-            self.graph.bounds = (
-                min(0.0, float(data[3].min())),
-                max(0.0, float(data[3].max())),
-            )
-        self.copy_button.setEnabled(True)
-        self.graph.assign(data, self.scale.value())
-        self.csv_button.setEnabled(True)
-        g = data[3]
-        self.summary.setText(
-            f"GV   min {number(g.min())}    max {number(g.max())}    среднее {number(g.mean())}"
-        )
-        self.inspect_sample(-1)
-
-    def inspect_sample(self, i):
-        data = self.graph.data
-        self.view.marker = None
-        if data is not None:
-            d, x, y, g = data
-            if i >= 0:
-                self.view.marker = (int(x[i]), int(y[i]))
-                mm = (
-                    f"   {number(d[i]*self.graph.scale)} мм" if self.graph.scale else ""
-                )
-                self.readout.setText(
-                    f"{number(d[i])} px{mm}     X {x[i]}    Y {y[i]}     GV {g[i]:.9g}"
-                )
-            else:
-                self.readout.setText(
-                    f"{len(g)} отсчётов  ·  Размах GV {number(np.ptp(g))}  ·  Наведите курсор на график"
-                )
-        self.view.update()
-
-    def copy_samples(self):
-        if self.graph.data is None:
-            return
-        scale = self.graph.scale
-        rows = ["Экспозиция\tЛиния\tПуть px\tПуть мм\tX px\tY px\tGV"]
-        width = WIDTHS[self.band.currentIndex()]
-        if width > 1:
-            rows[0] = rows[0][:-2] + f"Среднее GV, полоса {width} px"
-        for d, x, y, g in zip(*self.graph.data):
-            values = (
-                self.index + 1,
-                self.selector.currentIndex() + 1,
-                float(d),
-                float(d * scale) if scale else "",
-                int(x),
-                int(y),
-                float(g),
-            )
-            rows.append("\t".join(str(v).replace(".", ",") for v in values))
-        QApplication.clipboard().setText("\n".join(rows))
-        self.statusBar().showMessage(
-            f"Профиль скопирован. Отсчётов: {len(rows)-1}", 3000
-        )
-
-    def save_profile_csv(self):
-        if self.graph.data is None:
-            return
-        i = self.selector.currentIndex() + 1
-        dest, _ = QFileDialog.getSaveFileName(
-            self,
-            "Профиль GV в новый CSV",
-            str(Path.home() / f"{self.path.stem}_E{self.index+1}_L{i}.csv"),
-            "CSV (*.csv)",
-        )
-        if not dest:
-            return
-        try:
-            dv.verify_source(self.path, self.stamp)
-            export_profile(
-                dest,
-                self.graph.data,
-                self.graph.scale,
-                self.index + 1,
-                i,
-                WIDTHS[self.band.currentIndex()],
-            )
-            self.statusBar().showMessage("Профиль GV сохранён", 3000)
-        except FileExistsError:
-            self.error("Файл существует. Выберите новое имя.")
-        except Exception as exc:
-            self.error(exc)
-
-    def clear_regions(self):
-        fr = self.current_record()
-        self.cancel_pick()
-        if fr is not None:
-            fr.pop("gv_regions", None)
-            self.mark_dirty()
-        self.refresh_regions()
-
-    def refresh_regions(self):
-        fr = self.current_record()
-        regions = (
-            fr.get("gv_regions", {})
-            if self.raw is not None and fr and self.gv_dock.isVisible()
-            else {}
-        )
-        self.view.regions = regions
-        self.view.update()
-        stats = {}
-        for name, label in self.stats_labels.items():
-            label.setText(name + "   Выделите область")
-            if name in regions:
-                try:
-                    stats[name] = region_stats(self.raw, regions[name])
-                except ValueError:
-                    label.setText(name + "   Проверьте границы")
-                    continue
-                n, m, s = stats[name]
-                label.setText(f"{name}   GV {number(m)}    σ {number(s)}    {n} px")
-        self.result.setText("Выделите объект A и фон B на одном кадре.")
-        if len(stats) == 2:
-            delta, pct = contrast(stats["A"], stats["B"])
-            text = number(pct) + " %" if pct is not None else "не определён (B = 0)"
-            ratio = cnr(stats["A"], stats["B"])
-            display = number(ratio) if ratio is not None else "не определён (σ B = 0)"
-            self.result.setText(
-                f"ΔGV  {number(delta)}    ·    Контраст  {text}\nCNR (A/B)  {display}"
-            )
-
-    def sync_quiet(self):
-        fr = self.current_record() if self.raw is not None else None
-        enabled = bool(fr and fr.get("quiet_on", False))
-        amount = int((fr or {}).get("quiet_power", 30))
-        for widget, value, setter in (
-            (self.quiet_button, enabled, self.quiet_button.setChecked),
-            (self.quiet_power, amount, self.quiet_power.setValue),
-        ):
-            old = widget.blockSignals(True)
-            setter(value)
-            widget.blockSignals(old)
-        self.quiet_button.setEnabled(fr is not None)
-        self.quiet_power.setEnabled(enabled)
-        self.quiet_value.setText(
-            f"{self.quiet_power.value()} %" if enabled else "выкл."
-        )
-
-    def quiet_changed(self, *args):
-        fr = self.current_record()
-        if self.raw is None or fr is None:
-            return
-        fr["quiet_on"] = self.quiet_button.isChecked()
-        fr["quiet_power"] = self.quiet_power.value()
-        self.sync_quiet()
-        self.queue_render()
-        if self.sender() is self.quiet_button:
-            self.view.setFocus()
-
-    def sync_focus(self):
-        if not hasattr(self, "focus_mode"):
-            return
-        ready = self.raw is not None and self.current_record() is not None
-        mode = self.filter_mode.currentIndex()
-        self.sync_quiet()
-        self.focus_mode.setEnabled(ready)
-        self.focus_mode.setCurrentIndex(mode)
-        self.focus_power.blockSignals(True)
-        self.focus_power.setValue(self.strength.value())
-        self.focus_power.blockSignals(False)
-        self.focus_level.setText(f"{self.strength.value()} %")
-        self.focus_button.setText("Выкл · Ctrl+E" if mode else "Усилить · Ctrl+E")
-        self.focus_button.setEnabled(ready)
-        self.focus_power.setEnabled(ready and mode > 0)
-
-    def select_focus(self, mode):
-        if mode and not self.strength.value():
-            self.strength.setValue(60)
-        self.filter_mode.setCurrentIndex(mode)
-        self.view.setFocus()
-
-    def toggle_focus(self):
-        fr = self.current_record()
-        if self.raw is None or fr is None:
-            return
-        mode = fr.get("gv_last_mode", 4)
-        self.select_focus(
-            0
-            if self.filter_mode.currentIndex()
-            else (mode if mode in range(1, len(FILTERS)) else 4)
-        )
-
-    def apply_profile(self, name):
-        if name == "Оригинал" and hasattr(self, "filter_mode"):
-            self.filter_mode.setCurrentIndex(0)
-            self.quiet_button.setChecked(False)
-        super().apply_profile(name)
-
-    def filter_changed(self, *args):
-        fr = self.current_record()
-        if self.raw is None or fr is None:
-            return
-        fr["gv_filter"] = self.filter_mode.currentIndex()
-        fr["gv_strength"] = self.strength.value()
-        self.strength.setEnabled(bool(fr["gv_filter"]))
-        self.amount.setText(f"{fr['gv_strength']} %")
-        if fr["gv_filter"]:
-            fr["gv_last_mode"] = fr["gv_filter"]
-        self.sync_focus()
-        self.queue_render()
-
-    def submit(self, function, arguments, success, failure=None, background=False):
-        if function is dv.process_image:
-            fr = self.current_record() or {}
-            mode = fr.get("gv_filter", 0)
-            strength = fr.get("gv_strength", 40)
-            if self.inside_only.isChecked() and self.weld_button.isChecked():
-                arguments = (
-                    self.original,
-                    self.view.weld_tracks,
-                    self.view.weld_width,
-                    fr.get("quiet_power", 30) if fr.get("quiet_on") else 0,
-                    mode,
-                    strength,
-                    *arguments,
-                )
-                function = render_inside
-            elif fr.get("quiet_on"):
-                arguments = (fr.get("quiet_power", 30), mode, strength, *arguments)
-                function = render_quiet
-            elif mode in (1, 2, 3, 4, 5, 6) and strength:
-                arguments = (mode, strength, *arguments)
-                function = render_filtered
-        return super().submit(function, arguments, success, failure, background)
-
-    def update_title(self):
-        super().update_title()
-        fr = self.current_record()
-        if self.raw is not None and fr and not self.space_held:
-            mode = fr.get("gv_filter", 0)
-            strength = fr.get("gv_strength", 40)
-            if mode in (1, 2, 3, 4, 5, 6) and strength:
-                self.title_label.setText(
-                    self.title_label.text() + f"  ·  {FILTERS[mode]} {strength}%"
-                )
-
-            if fr.get("quiet_on"):
-                self.title_label.setText(
-                    self.title_label.text()
-                    + f"  ·  Зерно ↓ {fr.get('quiet_power',30)}%"
-                )
-
-            if self.inside_only.isChecked() and self.weld_button.isChecked():
-                self.title_label.setText(
-                    self.title_label.text()
-                    + (
-                        " · Только шов"
-                        if self.view.weld_tracks
-                        else " · Оригинал без зоны"
-                    )
-                )
-
-
-def install_icon(app):
-    from PySide6.QtGui import QIcon
-    path = Path(__file__).resolve().with_name("RedUsersLab.ico")
-    icon = QIcon(str(path))
-    if icon.pixmap(32, 32).isNull():
-        return False
-    app.setWindowIcon(icon)
-    return True
-
-
-def main():
-    if "--smoke-test" in sys.argv:
-        import tempfile, os
-        with tempfile.TemporaryDirectory() as folder:
-            os.environ["QT_QPA_PLATFORM"] = "offscreen"
-            app = QApplication([])
-            if not install_icon(app):
-                raise RuntimeError("RedUsersLab.ico failed to load")
-            app.setApplicationName("VisionSmoke_" + Path(folder).name)
-            app.setOrganizationName("RedUsersLabTests")
-            w = RedUsersLab153()
-            w.show()
-            app.processEvents()
-            import time
-            center = AICenter.Center(w)
-            center.show()
-            deadline = time.monotonic() + 10
-            while center.task and time.monotonic() < deadline:
-                app.processEvents()
-                time.sleep(0.01)
-            if center.task or not center.code.count():
-                raise RuntimeError("AI center smoke test failed")
-            center.reject()
-            import MacroRK
-            if sys.platform == "win32":
-                import pythoncom
-                from win32com.client import DispatchEx
-            sample = np.arange(4096, dtype=np.uint16).reshape(64, 64)
-            a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
-            if b.shape != a.shape or b.dtype != np.uint8 or not w.close():
-                raise RuntimeError("VISION smoke test failed")
-        return
-    if sys.platform == "win32":
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RedUsersLab.Vision")
-    app = QApplication(sys.argv)
-    install_icon(app)
-    app.setApplicationName("RedUsersLab152Preview")
-    app.setOrganizationName("DefectVisionNDT")
-    app.setApplicationDisplayName("RedUsersLab")
-    app.setApplicationVersion(VERSION)
-    app.setStyle("Fusion")
-    app.setStyleSheet(dv.STYLE)
-    sys.excepthook = dv.exception_hook
-    window = RedUsersLab153()
-    window.showMaximized()
-    sys.exit(app.exec())
-
-
-if __name__ == "__main__":
-    main()
+name: Build RedUsersLab 1.5.4.8 RK2 VISION Windows x64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Python x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+
+      - name: Verify source files
+        shell: pwsh
+        run: |
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
+            if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
+          }
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install dependencies
+        run: >
+          python -m pip install pywin32 "PySide6>=6.7,<6.11" "numpy>=1.26,<3"
+          "opencv-python-headless>=4.10,<5" "pydicom>=3.0,<4"
+          "tifffile>=2024.1.1" imagecodecs "pylibjpeg>=2"
+          pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
+
+      - name: Verify imports
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.4.8' and hasattr(GVTools, 'Review')"
+
+      - name: Test automatic weld search
+        shell: pwsh
+        run: |
+          @'
+          import numpy as np
+          import WeldRegion as wr
+          y,x=np.indices((240,640))
+          raw=(20000-9000*np.exp(-((y-100-.07*x)/14)**2)).astype('uint16')
+          raw.setflags(write=False)
+          for vertical, a in [(False,raw),(True,raw.T)]:
+              direction,tracks=wr.locate(a,'MONOCHROME1')
+              assert direction==vertical and len(tracks)==1
+              u,v,r=tracks[0]
+              assert np.max(np.abs(v-100-.07*u))<5 and r>0
+          assert wr.locate(np.ones_like(raw),'MONOCHROME1') is None
+          assert wr.locate(np.random.default_rng(42).normal(size=raw.shape),'MONOCHROME1') is None
+          import WeldTools as wt
+          z=wr.locate(raw,"MONOCHROME1")
+          edited=wt.arrays(wt.pack(z))
+          m=wt.mask(raw.shape,edited,1.0)
+          src=np.full(raw.shape,41,np.uint8)
+          out=wt.local_image(np.full_like(src,215),src,edited,1.)
+          assert np.all(out[m==0]==41) and out.max()==215
+          np.testing.assert_array_equal(m.T,wt.mask(raw.T.shape,(True,edited[1]),1.))
+          for mode in (1,2,3):
+              assert len(wt.screen(raw,"MONOCHROME1",edited,1.,mode))<=24
+          band=[(np.arange(320),np.full(320,90.),65.)]
+          base=np.full((180,320),10000,np.uint16)
+          sample=base.copy()
+          sample[87:94,64:71]=12500
+          sample[45:49,120:194]=12700
+          sample[89:93,210:285]=12700
+          sample[5:10,200:205]=14000
+          assert not wt.screen(base,'MONOCHROME1',(False,band),1,1)
+          for mode,x0,y0 in ((1,67,90),(2,150,46),(3,245,90)):
+              for vertical in [False,True]:
+                  a,photo,x,y=(65535-sample.T,'MONOCHROME2',y0,x0) if vertical else (sample,'MONOCHROME1',x0,y0)
+                  hits=wt.screen(a,photo,(vertical,band),1,mode)
+                  assert any(l<=x<l+w and t<=y<t+h for l,t,w,h in hits),(mode,hits)
+                  assert not any((l if vertical else t)<=7 for l,t,_,_ in hits)
+          print("Weld region checks passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test image processing
+        shell: pwsh
+        run: |
+          @'
+          import numpy as np
+          import DefectVision as dv
+          raw = np.linspace(0, 40000, 512*256, dtype=np.uint16).reshape(256,512)
+          before = raw.copy()
+          raw.setflags(write=False)
+          limits = dv.robust_limits(raw)
+          for mode in range(len(dv.MODES)):
+              settings = dict(dv.DEFAULT_SETTINGS, mode=mode)
+              result = dv.process_image(raw, "MONOCHROME1", limits, settings)
+              assert result.shape == raw.shape and result.dtype == np.uint8
+          assert not raw.flags.writeable and np.array_equal(before, raw)
+          print("Image processing checks passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test archive database and Excel
+        shell: pwsh
+        run: |
+          @'
+          import tempfile, threading
+          from pathlib import Path
+          from openpyxl import Workbook, load_workbook
+          import RedUsersLab as app
+          with tempfile.TemporaryDirectory() as folder:
+              root = Path(folder)
+              db_path = root / "test.sqlite3"
+              app.initialize_database(db_path)
+              for prefix in ("TPI-\u0420\u041a", "TPI-PK", "\u0422\u041f\u0418-\u0420\u041a"):
+                  assert app.report_key(prefix+"-700001") == "TPI-PK-700001"
+              assert not app.report_key("OTHER-700001")
+              excel = root / "journal.xlsx"
+              book = Workbook()
+              sheet = book.active
+              sheet.title = "Journal"
+              row = [""]*26
+              row[5], row[9], row[10] = "351-1107-CN", "F04", "273x3,4"
+              row[17] = "\u0413\u043e\u0434\u0435\u043d"
+              row[18], row[20], row[21] = "TPI-PK-700001", "(340-350)Aa0,6x2,0<;;", 21
+              sheet.append(row)
+              row[18], row[20] = "TPI-PK-700002", "(400-460)2Ac25,0Aa1,0x2,0>;;"
+              sheet.append(row)
+              book.save(excel)
+              book.close()
+              before = excel.read_bytes()
+              cancel = threading.Event()
+              progress = lambda *args: None
+              app.import_excel(db_path, excel, "Journal", progress, cancel)
+              assert excel.read_bytes() == before
+              dummy = root / "TPI-PK-700001.DCM"
+              dummy.write_bytes(b"INDEX TEST ONLY")
+              app.scan_archive(db_path, root, progress, cancel)
+              db = app.database_connect(db_path)
+              rows = db.execute("SELECT j.*, NULL AS linked_path FROM journal j ORDER BY row_number").fetchall()
+              assert len(rows)==2 and rows[0]["joint"]=="F04"
+              assert rows[0]["accepted_marks"]==1 and rows[1]["rejected_marks"]==1
+              assert db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+              assert db.execute("SELECT COUNT(*) FROM links").fetchone()[0] == 0
+              sub=root/"nested"/"again"
+              sub.mkdir(parents=True)
+              (sub/"sample.DcM").write_bytes(b"index")
+              tests = root/"_internal"/"pydicom"/"data"/"test_files"
+              tests.mkdir(parents=True)
+              (tests/"sample.dcm").write_bytes(b"skip")
+              for ext in ("dicom","diconde","jpg","tiff","png","dcm.tmp","xlsx"):
+                  (sub/("skip."+ext)).write_bytes(b"skip")
+              with tempfile.TemporaryDirectory() as second:
+                  other=Path(second)
+                  (other/"sample.DcM").write_bytes(b"test")
+                  app.scan_archive(db_path,[root,sub,other,root],progress,cancel)
+                  assert db.execute("SELECT COUNT(*) FROM files").fetchone()[0]==3
+                  assert len(app.archive_roots(db))==3
+                  cancel.set()
+                  try: app.scan_archive(db_path,[root],progress,cancel)
+                  except app.OperationCancelled: pass
+                  else: raise AssertionError("Cancellation ignored")
+                  assert db.execute("SELECT COUNT(*) FROM files").fetchone()[0]==3
+                  cancel.clear()
+              print("Recursive DCM checks passed.")
+              db.close()
+              target = root / "export.xlsx"
+              app.write_excel_export(rows,target)
+              check = load_workbook(target,read_only=True)
+              values = list(check.active.values)
+              check.close()
+              assert len(values)==3 and values[1][9]=="F04" and len(values[0])==27
+              assert excel.read_bytes()==before
+          print("SQLite and Excel checks passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Qt interface
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          @'
+          from PySide6.QtWidgets import QApplication
+          import RedUsersLab as module
+          app = QApplication([])
+          app.setApplicationName("RedUsersLabBuildTest153")
+          app.setOrganizationName("RedUsersLabBuildTest")
+          window = module.RedUsersLab151()
+          window.show()
+          app.processEvents()
+          assert isinstance(window.view, module.MeasurementCanvas)
+          archive = module.ArchiveDialog(window, window.archive_db)
+          archive.show()
+          app.processEvents()
+          archive.close()
+          archive.shutdown()
+          window.close()
+          print("Qt interface checks passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test viewer and archive on 21 synthetic exposures
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          @'
+          import json, sys, tempfile, threading, time, traceback
+          from pathlib import Path
+          from unittest.mock import patch
+          import numpy as np
+          from openpyxl import Workbook
+          from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+          from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+          from PySide6.QtWidgets import QApplication, QPushButton, QMessageBox
+          import DefectVision as dv
+          import RedUsersLab as rul
+          import DefectCards as cards
+          import GVTools as gv
+
+          def fixture(path):
+              meta = FileMetaDataset()
+              meta.TransferSyntaxUID = ExplicitVRLittleEndian
+              meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.1.4"
+              meta.MediaStorageSOPInstanceUID = generate_uid()
+              ds = FileDataset(str(path), {}, file_meta=meta, preamble=bytes(128))
+              ds.SOPClassUID = meta.MediaStorageSOPClassUID
+              ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+              items, expected = [], []
+              for i in range(21):
+                  data = np.arange(64 * 128, dtype="<u2").reshape(64, 128) + i
+                  item = Dataset()
+                  item.Rows, item.Columns = data.shape
+                  item.SamplesPerPixel = 1
+                  item.PhotometricInterpretation = "MONOCHROME1"
+                  item.BitsAllocated = item.BitsStored = 16
+                  item.HighBit, item.PixelRepresentation = 15, 0
+                  item.add_new(0x7FE00010, "OW", data.tobytes())
+                  items.append(item)
+                  expected.append(data)
+              ds.add_new(0x20200110, "SQ", items)
+              ds.save_as(path, enforce_file_format=True)
+              return expected
+
+          def confirm():
+              if hasattr(rul, "ask"):
+                  return patch.object(rul, "ask", return_value=True)
+              return patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes)
+
+          app = QApplication([])
+          app.setApplicationName("RedUsersLabTest153_" + str(time.time_ns()))
+          app.setOrganizationName("RedUsersLabBuildTest")
+          app.setStyle("Fusion")
+          app.setStyleSheet(dv.STYLE)
+          errors = []
+          sys.excepthook = lambda *exc: (traceback.print_exception(*exc), errors.append(str(exc[1])))
+          window = gv.RedUsersLab153()
+          window.error = lambda msg: errors.append(str(msg))
+          window.info_message = lambda msg: None
+          window.show()
+          app.processEvents()
+          assert isinstance(window.view, rul.MeasurementCanvas)
+          assert any(b.text() == "\u0410\u0420\u0425\u0418\u0412 \u0420\u041a" for b in window.findChildren(QPushButton))
+          assert window.tabs.tabText(2) == "\u0421\u0442\u044b\u043a"
+          keys = [sc.key().toString() for sc in window.shortcuts]
+          for key in ("Ctrl+J", "Ctrl+Shift+J", "Ctrl+M"):
+              assert keys.count(key) == 1, keys
+
+          with tempfile.TemporaryDirectory() as folder:
+              root = Path(folder)
+              path = root / "TPI-PK-700001.DCM"
+              expected = fixture(path)
+              original = path.read_bytes()
+              frames = dv.build_index(path, [])
+              assert len(frames) == len(expected)
+              for i, frame in enumerate(frames):
+                  assert frame["kind"] == "dissoft"
+                  raw = dv.read_checked_frame(path, dv.file_stamp(path), frame)
+                  assert not raw.flags.writeable
+                  np.testing.assert_array_equal(raw, expected[i])
+              book = Workbook()
+              row = [""] * 26
+              row[5], row[7], row[8], row[9] = "L01", "ETTS", "IIIB", "F04"
+              row[13], row[14], row[17] = 273, 3.4, "\u0420\u0435\u043c\u043e\u043d\u0442"
+              row[18], row[20] = "TPI-\u0420\u041a-700001", "(40-55)Da>"
+              row[1:4] = ["Company","19.12.2026","D01"]
+              row[11:13] = [273,3.4]
+              row[15:17] = ["type","method"]
+              row[21] = 21
+              row += [""]*(32-len(row))
+              row[31] = chr(0x41f)
+              book.active.append(row)
+              xlsx = root / "journal.xlsx"
+              book.save(xlsx)
+              book.close()
+              before = xlsx.read_bytes()
+              args = (lambda *a: None, threading.Event())
+              rul.scan_archive(window.archive_db, root, *args)
+              rul.import_excel(window.archive_db, xlsx, "Sheet", *args)
+              archive = rul.ArchiveDialog(window, window.archive_db)
+              try:
+                  archive.show()
+                  app.processEvents()
+                  selected = archive.selected if hasattr(archive, "selected") else archive.selected_row
+                  assert selected()["candidate_count"] == 1
+                  assert Path(selected()["linked_path"]).samefile(path)
+                  assert selected()["manual_stamp"] is None
+                  import MacroRK
+                  with patch.object(MacroRK,"show") as launch:
+                      archive.run_rk()
+                      transfer=MacroRK.prepare(launch.call_args.args[1])
+                      assert transfer[31]==chr(0x41f) and transfer[20]==row[20]
+                  with confirm():
+                      archive.unlink()
+                  rul.refresh_matches(window.archive_db,*args)
+                  archive.refresh_all()
+                  assert not selected()["linked_path"]
+                  with confirm():
+                      if hasattr(archive, "confirm_link"):
+                          archive.confirm_link()
+                      else:
+                          archive.link(False)
+                  archive.open_selected()
+                  assert Path(archive.requested_open).samefile(path)
+                  window.add_files([archive.requested_open], True)
+              finally:
+                  archive.shutdown()
+              end = time.monotonic() + 30
+              while window.raw is None and not errors and time.monotonic() < end:
+                  app.processEvents()
+                  time.sleep(0.01)
+              assert not errors, errors
+              assert window.raw is not None, "Frame load timeout"
+              np.testing.assert_array_equal(window.raw, expected[0])
+              with patch.object(MacroRK,"show") as launch:
+                  window.export_pdf()
+                  assert MacroRK.prepare(launch.call_args.args[1])==transfer
+              window.on_selection("line", [10, 20, 90, 20])
+              window.scale.setValue(0.125)
+              assert window.view.measurement_scale == 0.125
+              assert "10.000" in window.line_info.toPlainText()
+              window.rotate(90)
+              window.flip("flip_h")
+              visible = window.view.grab().toImage()
+              window.toggle_measurement_labels()
+              assert visible != window.view.grab().toImage()
+              assert len(window.view.lines) == 1
+              window.card_fields["line"].setText("EXISTING")
+              decision = window.result_combo.currentText()
+              with confirm():
+                  window.transfer_journal_card()
+              assert not errors, errors
+              saved = json.loads(window.record_path.read_text(encoding="utf-8"))
+              assert saved["card"]["joint"] == row[9]
+              assert saved["card"]["line"] == "EXISTING"
+              assert saved["card"]["journal_u"] == row[20]
+              assert saved["card"]["result"] == decision
+              assert saved["journal_import"]["source_result"] == row[17]
+              window.norm_from_card()
+              assert window.norm_group.currentIndex() == 2
+
+              window.tabs.setCurrentIndex(window.page)
+              with patch.object(cards.QInputDialog, "getInt", side_effect=[(350,True),(340,True)]):
+                  window.set_ruler()
+              assert window.scale.value()==0.125
+              window.on_selection("line", [18,30,82,30])
+              assert window.tabs.currentIndex()==window.page
+              from PySide6.QtCore import QTimer
+              def fill_editor():
+                  ed=app.activeModalWidget()
+                  if not isinstance(ed,cards.Editor):
+                      errors.append("Missing card editor")
+                      if ed: ed.reject()
+                      return
+                  ed.kind.setCurrentIndex(1)
+                  ed.size.setText("0.6x2.0")
+                  ed.mark.setCurrentIndex(1)
+                  ed.save.click() if ed.save.isEnabled() else ed.reject()
+              QTimer.singleShot(0,fill_editor)
+              window.edit_card(False)
+              assert window.output.toPlainText()=="(341-349)Aa0,6x2,0<;;",window.output.toPlainText()
+              assert window.journal_u.toPlainText()==row[20]
+              assert window.result_combo.currentText()==decision
+              assert cards.project(dict(line=[0,0,0,100],marks=[0,100]),[3,20,3,80])==[20,80]
+              try:
+                  cards.project(dict(line=[0,0,0,100],marks=[0,100]),[3,-20,3,80])
+              except ValueError: pass
+              else: raise AssertionError("Extrapolation allowed")
+              window.exposures.setCurrentRow(1)
+              assert window.cards.count()==0 and not window.current_record().get("ruler")
+              window.add_files([str(path)],True)
+              end=time.monotonic()+15
+              while window.raw is None and not errors and time.monotonic()<end:
+                  app.processEvents()
+                  time.sleep(0.01)
+              assert window.raw is not None and window.cards.count()==1,errors
+              assert window.output.toPlainText()=="(341-349)Aa0,6x2,0<;;"
+              assert window.current_record()["defect_cards"][0]["exposure"]==1
+              assert window.journal_u.toPlainText()==row[20]
+
+              window.gv_button.click()
+              app.processEvents()
+              assert window.gv_dock.isVisible()
+              window.selector.setCurrentIndex(0)
+              dist, xs, ys, values = window.graph.data
+              assert len(dist)==81 and dist[-1]==80
+              np.testing.assert_array_equal(values,expected[0][20,10:91])
+              assert window.graph.scale==0.125
+              window.inspect_sample(20)
+              assert window.view.marker==(30,20)
+              for key, rect in [('A',[2,3,7,9]),('B',[30,30,40,40])]:
+                  window.pick(key)
+                  window.on_selection('roi',rect)
+              assert len(window.view.regions)==2
+              assert window.current_record()['roi'] is None
+              a = gv.region_stats(np.array([[6,10]]),[0,0,2,1])
+              assert a==(2,8,2)
+              assert gv.contrast(a,(1,4,0))==(4,100)
+              assert gv.contrast(a,(1,0,0))==(8,None)
+              baseline = window.raw.copy()
+              for mode in (1,2,3,4,5,6):
+                  window.filter_mode.setCurrentIndex(mode)
+                  window.render_timer.stop()
+                  window.render()
+                  window.render_future.result(timeout=15)
+                  window.poll_jobs()
+                  assert window.processed.dtype==np.uint8
+                  np.testing.assert_array_equal(window.raw,baseline)
+                  np.testing.assert_array_equal(window.graph.data[3],values)
+              window.vision_button.click()
+              window.render_timer.stop()
+              window.render()
+              window.render_future.result(timeout=15)
+              window.poll_jobs()
+              assert window.filter_mode.currentIndex()==6 and window.strength.value()==65
+              base, tested = gv.VisionPreview.preview_pair(window.raw,window.frames[window.index]['photo'])
+              np.testing.assert_array_equal(window.processed,tested)
+              np.testing.assert_array_equal(gv.VisionPreview.vision_preview(window.raw,'MONOCHROME1',base,0),base)
+              for mm,ok in [(1.49,False),(1.5,True),(3.0,True),(3.01,False)]:
+                  assert gv.gap_value([0,0,1,0],mm)['within_range']==ok
+              assert gv.gap_value([0,0,1,0],0) is None
+              with patch.object(QMessageBox,"question",return_value=QMessageBox.StandardButton.Yes):
+                  window.gap_button.click()
+                  assert window.save_record()
+                  assert gv.manifest(window)[0][0]["manual_gap"]["mm"]==8
+                  window.gap_reset.click()
+                  assert "manual_gap" not in gv.manifest(window)[0][0]
+              assert window.journal_u.toPlainText()==row[20]
+              prior = window.processed.copy()
+              for active in (True,False):
+                  window.quiet_button.click()
+                  assert window.quiet_button.isChecked() == active
+                  window.render_timer.stop()
+                  window.render()
+                  window.render_future.result(timeout=15)
+                  window.poll_jobs()
+                  np.testing.assert_array_equal(window.raw,baseline)
+                  np.testing.assert_array_equal(window.graph.data[3],values)
+              np.testing.assert_array_equal(window.processed,prior)
+              grain=np.random.default_rng(42).integers(118,139,(128,160),dtype=np.uint8)
+              grain[50,50]=40
+              grain[80,80]=230
+              filtered=gv.suppress_grain(grain,grain.astype(np.uint16)*100,55)
+              assert filtered[:40].std()<grain[:40].std()
+              assert filtered[50,50]==40 and filtered[80,80]==230
+              print("Adaptive grain checks passed.")
+              gv.export_profile(root/'profile.csv',window.graph.data,window.graph.scale,1,1)
+              assert len((root/'profile.csv').read_text(encoding="utf-8-sig").splitlines())==82
+              window.gv_button.click()
+              app.processEvents()
+              assert not window.view.regions and not window.gv_dock.isVisible()
+              assert not errors,errors
+              print('GV, contrast and enhancement checks passed.')
+              print("Defect cards and ruler tests passed")
+              review = window.review
+              review.toggle.click()
+              window.hint_key += 1
+              window.view.mark_kind = 1
+              window.view.suggestions = [(9,11,7,9),(30,12,8,7),(50,20,7,7)]
+              review.sync()
+              review.klass.setCurrentIndex(1)
+              review.accept.click()
+              review.next.click()
+              review.reject.click()
+              frames, labels = gv.manifest(window)
+              assert len(labels)==2 and labels[0]['class_code']=='Aa'
+              assert labels[0]['bbox']==[9,11,16,20] and labels[1]['status']=='negative'
+              assert gv.export_file(root/'reviews.json',window.path,window.stamp,frames,labels)==2
+              review.clear.click()
+              assert len(gv.manifest(window)[1])==1
+              review.mode.setCurrentIndex(0)
+              with patch.object(gv.QInputDialog,'getItem',return_value=(review.klass.itemText(1),True)):
+                  review.add_box.click()
+                  window.on_selection('roi',[5,8,12,16])
+              frames, labels = gv.manifest(window)
+              assert gv.review_counts(labels)['manual']==1
+              assert labels[-1]['bbox']==[5,8,12,16] and labels[-1]['class_code']=='Aa'
+              assert not review.reject.isEnabled()
+              import AICenter as ai
+              stop = threading.Event()
+              items = ai.collect(window.archive_db,window.data_dir,[],stop,[])
+              stats = ai.stats(items)
+              assert stats['frames']==21 and stats['manual']==1 and stats['reviewed']==1,stats
+              target = next(r for r in items if r['mode']=='manual')
+              assert ai.preview(target).ndim==2
+              output, count = ai.export_samples(root,[target,target],stop,[])
+              assert count==1
+              assert np.load(output/'000001.npy',allow_pickle=False).dtype==expected[0].dtype
+              center = ai.Center(window)
+              center.show()
+              deadline = time.monotonic()+15
+              while center.task and time.monotonic()<deadline:
+                  app.processEvents()
+                  time.sleep(0.01)
+              assert center.rows, center.message.text()
+              center.origin.setCurrentIndex(1)
+              assert center.model.rowCount()==1
+              import Atlas
+              assert len(Atlas.unique(items))==21
+              events,rulers=Atlas.intervals(items)
+              assert any(event[:2]==(40,55) for event in events),events
+              assert 1 in rulers
+              log,total=Atlas.pack(root,items,True,True,stop,[])
+              assert total["frames"]==21 and total["samples"]==2,total
+              assert Atlas.pack(root,items,True,True,stop,[])[1]["resumed"]==21
+              assert Atlas.make_bundle(log)[1]==21
+              for view in (Atlas.Map(center,target),Atlas.Gallery(center),Atlas.Collector(center)):
+                  view.show()
+                  app.processEvents()
+                  view.reject()
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION,MacroRK.VERSION}=={"1.5.4.8"}
+              first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
+              assert len(first["preview_sha256"])==64
+              thumb=log.parent/first["preview"]
+              thumb.write_bytes(b"broken")
+              again=Atlas.pack(root,items,True,True,stop,[])[1]
+              assert again["resumed"]==20 and thumb.stat().st_size>6,again
+              assert not list(log.parent.glob("*.progress.json"))
+              values = ["1","test","19.12.2026","D","L-F01","L","M","EE23","I","F01","33x4","33,42","4,55","33,42","4,55","joint","weld","ok","TPI-PK-9880","","1)Aa0,3<;;","2","","","",""]
+              record = dict(row_number=2,report=values[18],joint=values[9],original_row=json.dumps(values))
+              mapped = MacroRK.prepare(record)
+              assert mapped[11]==33.42 and mapped[21]==2 and mapped[20]==values[20]
+              dialog=MacroRK.Dialog(window,record,mapped)
+              dialog.show()
+              app.processEvents()
+              dialog.reject()
+              print("MacroRK data, Atlas and collector checks passed.")
+              center.reject()
+              print("AI center checks passed.")
+              review.clear.click()
+              assert gv.review_counts(gv.manifest(window)[1])['manual']==0
+              review.toggle.click()
+              print('Candidate review checks passed.')
+              assert path.read_bytes() == original and xlsx.read_bytes() == before
+              assert window.close()
+              window.pool.shutdown(wait=True)
+              window.background_pool.shutdown(wait=True)
+              assert not errors, errors
+          print("21 synthetic exposures, archive, card and measurement checks passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Optional local Excel template
+        shell: pwsh
+        run: |
+          if (Test-Path "RK.xlsm" -PathType Leaf) {
+            python -c "from pathlib import Path; import MacroRK; MacroRK.verify(Path('RK.xlsm'))"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            "RK_OPTION=--add-data RK.xlsm:." >> $env:GITHUB_ENV
+          } else {
+            "RK_OPTION=" >> $env:GITHUB_ENV
+          }
+
+      - name: Build portable RedUsersLab
+        shell: cmd
+        run: >
+          python -m PyInstaller --noconfirm --clean --onedir --windowed
+          --name RedUsersLab --icon RedUsersLab.ico --add-data "RedUsersLab.ico;." --contents-directory _internal %RK_OPTION%
+          --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
+          --collect-all tifffile --collect-all openpyxl
+          --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
+          --hidden-import=libjpeg --hidden-import=openjpeg
+          --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
+          --copy-metadata pylibjpeg-openjpeg GVTools.py
+
+      - name: Test packaged application
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath ".\dist\RedUsersLab\RedUsersLab.exe" -ArgumentList "--smoke-test" -PassThru
+          if (!$proc.WaitForExit(90000)) { $proc.Kill(); throw "Startup timed out" }
+          if ($proc.ExitCode -ne 0) { throw "Startup failed with code $($proc.ExitCode)" }
+
+      - name: Create portable folders
+        shell: pwsh
+        run: |
+          $root = "dist\RedUsersLab"
+          foreach ($dir in "Models","Templates","Standards") {
+            New-Item -ItemType Directory -Force -Path "$root\$dir"
+          }
+          @"
+          RedUsersLab 1.5.4.8 | Industrial Digital Radiography
+          Windows 10 / 11 x64 | Test build
+          Extract the complete package. Keep _internal beside RedUsersLab.exe.
+          Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
+          Manual boundaries are stored per exposure. Review mode stores human decisions separately.
+          Review mode: left-click to select, right-click to decide. Export labels as JSON.
+          Outside review mode, pink rings are unverified candidates.
+          Orange boxes outline edge signals. Blue boxes show central signals.
+          Search sensitivity changes the number of candidates. Review all exposures manually.
+          Ctrl+W toggles approximate weld search bands. Verify each overlay manually.
+          Ctrl+Shift+W zooms to detected bands. F4 fits the entire frame.
+          Ctrl+G opens raw GV profiles, A/B contrast and display filters.
+          Ctrl+Shift+N toggles adaptive grain suppression per exposure.
+          Ctrl+Shift+A opens the local AI dataset center. Check all exported crops before use.
+          Ctrl+Alt+V applies PRO + VISION at 65 percent. H uses a calibrated ruler.
+          Ctrl+E toggles display enhancement. Verify with original (hold Space).
+          Display filters may amplify noise and create halos. No AI detection.
+          Ctrl+J opens the archive. XLSX import is read-only.
+          Ctrl+Shift+J imports linked journal data into empty fields.
+          Ctrl+P runs the RK macro for the linked journal entry. Excel for Windows is required.
+          In Excel select Start!S2. Check both XLSB and PDF before use.
+          Ctrl+M toggles measurement labels.
+          The database is in local user data. Back up records separately.
+          Image interpretation, calibration and measurements require independent validation.
+          No trained AI model is included.
+          "@ | Set-Content "$root\README.txt" -Encoding UTF8
+          "Reserved for validated local ONNX models." | Set-Content "$root\Models\README.txt"
+          "Reserved for journal and report templates." | Set-Content "$root\Templates\README.txt"
+          "Verify the document designation and edition." | Set-Content "$root\Standards\README.txt"
+
+      - name: Verify portable package
+        shell: pwsh
+        run: |
+          if (!(Test-Path "dist\RedUsersLab\RedUsersLab.exe" -PathType Leaf)) { throw "Missing exe" }
+          if (!(Test-Path "dist\RedUsersLab\_internal" -PathType Container)) { throw "Missing _internal" }
+          $size = (Get-ChildItem "dist\RedUsersLab" -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          Write-Host "Portable package size (MB)" ([math]::Round($size / 1MB, 2))
+
+      - name: Upload RedUsersLab portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: RedUsersLab-1.5.4.8-RK2-VISION-Windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 6
