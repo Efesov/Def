@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.4.5 VISION Windows x64
+name: Build RedUsersLab 1.5.4.6 VISION Windows x64
 on:
   workflow_dispatch:
   push:
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas; assert GVTools.VERSION == '1.5.4.5' and hasattr(GVTools, 'Review')"
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas; assert GVTools.VERSION == '1.5.4.6' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -147,6 +147,24 @@ jobs:
               assert rows[0]["accepted_marks"]==1 and rows[1]["rejected_marks"]==1
               assert db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
               assert db.execute("SELECT COUNT(*) FROM links").fetchone()[0] == 0
+              sub=root/"nested"/"again"
+              sub.mkdir(parents=True)
+              (sub/"sample.DcM").write_bytes(b"index")
+              for ext in ("dicom","diconde","jpg","tiff","png","dcm.tmp","xlsx"):
+                  (sub/("skip."+ext)).write_bytes(b"skip")
+              with tempfile.TemporaryDirectory() as second:
+                  other=Path(second)
+                  (other/"sample.DcM").write_bytes(b"test")
+                  app.scan_archive(db_path,[root,sub,other,root],progress,cancel)
+                  assert db.execute("SELECT COUNT(*) FROM files").fetchone()[0]==3
+                  assert len(app.archive_roots(db))==3
+                  cancel.set()
+                  try: app.scan_archive(db_path,[root],progress,cancel)
+                  except app.OperationCancelled: pass
+                  else: raise AssertionError("Cancellation ignored")
+                  assert db.execute("SELECT COUNT(*) FROM files").fetchone()[0]==3
+                  cancel.clear()
+              print("Recursive DCM checks passed.")
               db.close()
               target = root / "export.xlsx"
               app.write_excel_export(rows,target)
@@ -544,7 +562,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.4.5 | Industrial Digital Radiography
+          RedUsersLab 1.5.4.6 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -583,7 +601,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.4.5-VISION-Windows-x64
+          name: RedUsersLab-1.5.4.6-VISION-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
