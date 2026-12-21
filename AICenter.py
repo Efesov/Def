@@ -1,4 +1,4 @@
-"""RedUsersLab AI 1.5.4.6 • © Алексей Ефесов. Local review catalogue."""
+"""RedUsersLab AI 1.5.4.8 • © Алексей Ефесов. Local review catalogue."""
 
 import hashlib
 import json
@@ -37,7 +37,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 
 KEY = "indication_reviews_v1"
-VERSION = Atlas.VERSION = "1.5.4.6"
+VERSION = Atlas.VERSION = "1.5.4.8"
 STATUS = {
     "positive": "Подтверждено",
     "negative": "Отклонено",
