@@ -1,1645 +1,2484 @@
-"""RedUsersLab 1.5.4.6 VISION. Archive extension for the unchanged 1.5.0 viewer."""
+"""RedUsersLab 1.5.4.6 — raw GV profiles, region contrast and display filters."""
 
-import sys, os, re, math, hashlib, json, sqlite3, threading, tempfile, queue
+import csv
+import hashlib
+import json
+from datetime import datetime, timezone
+import math
+import sys
 from pathlib import Path
-from datetime import date, datetime
-from contextlib import closing
-from concurrent.futures import ThreadPoolExecutor
-from openpyxl import Workbook, load_workbook
-from openpyxl.cell import WriteOnlyCell
-from openpyxl.styles import Font, PatternFill
-from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, QUrl
-from PySide6.QtGui import QPainter, QColor, QShortcut, QKeySequence, QDesktopServices
+import cv2
+import numpy as np
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal
+from PySide6.QtGui import (
+    QColor,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+    QPen,
+    QShortcut,
+    QTransform,
+)
 from PySide6.QtWidgets import (
     QApplication,
-    QDialog,
-    QVBoxLayout,
+    QComboBox,
+    QDockWidget,
+    QMenu,
+    QProgressBar,
+    QScrollArea,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QLineEdit,
-    QComboBox,
-    QListWidget,
-    QListWidgetItem,
-    QTableWidget,
-    QTableWidgetItem,
-    QAbstractItemView,
-    QFileDialog,
-    QInputDialog,
-    QMessageBox,
-    QProgressBar,
-    QPlainTextEdit,
+    QSlider,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
-import DefectVision as engine
+from PySide6.QtWidgets import QMessageBox, QInputDialog
+import VisionPreview
+import AICenter
+from PySide6.QtCore import QTimer
+import WeldRegion
+import WeldTools
+import DefectVision as dv
+import RedUsersLab as archive
+import DefectCards as cards
 
-VERSION = engine.VERSION = "1.5.4.6"
-APP_NAME = "RedUsersLab"
-PAGE_SIZE = 200
-time_now = engine.now
-file_signature = engine.file_stamp
-
-
-def normalized_path(path):
-    return os.path.normcase(str(Path(path).resolve()))
-
-
-def clean_text(x):
-    if x is None:
-        return ""
-    if isinstance(x, date):
-        return x.strftime("%d.%m.%Y")
-    if isinstance(x, float):
-        if not math.isfinite(x):
-            return ""
-        return str(int(x)) if x.is_integer() else str(x).replace(".", ",")
-    return str(x).strip()
-
-
-def normalize_text(x):
-    return clean_text(x).upper().replace("Ё", "Е")
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.6"
+FILTERS = [
+    "Без усиления",
+    "Локальный контраст",
+    "Мелкие детали",
+    "Снижение шума",
+    "Шов · обзор",
+    "Шов · детали",
+    "VISION",
+]
+COLORS = ("#47dfcf", "#ffbf69")
+CENTER = Qt.AlignmentFlag.AlignCenter
 
 
-def report_key(x):
-    text = normalize_text(x).translate(str.maketrans("ТПИРК–—", "TPIPK--"))
-    m = re.fullmatch(r"TPI[-_]?PK[-_]?([0-9]+)", re.sub(r"\s+", "", text))
-    return "TPI-PK-" + m[1] if m else ""
+SIZES = ((20, 55), (55, 20), (15, 15))
+WIDTHS = (1, 11, 21)
 
 
-def file_report_key(stem):
-    # Numeric stems also require an acquisition date match. Preserve leading zeros.
-    if re.fullmatch(r"[0-9]{4,}", stem):
-        return "TPI-PK-" + stem
-    return report_key(stem)
+def snr_raw(raw, x, y, width, height):
+    """Diagnostic raw GV statistics. No detector response linearization."""
+    if (width, height) not in SIZES or not (
+        0 <= x <= raw.shape[1] - width and 0 <= y <= raw.shape[0] - height
+    ):
+        raise ValueError("Рамка выходит за границы кадра")
+    area = raw[y : y + height, x : x + width].astype(np.float64)
+    mean = float(area.mean())
+    sigma = float(area.std())
+    rows = area.T if width > height else area
+    spread = rows.std(axis=1)
+    median = (
+        float(np.median(rows.mean(axis=1) / spread)) if np.all(spread > 0) else None
+    )
+    return mean, sigma, mean / sigma if sigma > 0 else None, median
 
 
-def defect_summary(x):
-    t = clean_text(x)
-    return dict(
-        dno=int(t.upper() == "ДНО"),
-        accepted_marks=t.count("<"),
-        rejected_marks=t.count(">"),
-        intervals=len(re.findall(r"\(\s*\d+\s*[-–—]\s*\d+\s*\)", t)),
+def profile(raw, line, width=1):
+    """Sample raw pixels using the same floor convention as the image cursor."""
+    x, y, a, b = map(float, line)
+    length = math.hypot(a - x, b - y)
+    h, w = raw.shape
+    if not (0 <= x < w and 0 <= a < w and 0 <= y < h and 0 <= b < h and length > 0):
+        raise ValueError("Линия вне кадра или нулевой длины")
+    n = math.ceil(length) + 1
+    xs = np.floor(np.linspace(x, a, n)).astype(np.intp)
+    ys = np.floor(np.linspace(y, b, n)).astype(np.intp)
+    if width not in WIDTHS:
+        raise ValueError("Недопустимая ширина полосы")
+    g = raw[ys, xs].astype(np.float64)
+    if width > 1:
+        counts = np.ones(n, dtype=int)
+        xx = np.linspace(x, a, n)
+        yy = np.linspace(y, b, n)
+        for k in range(-(width // 2), width // 2 + 1):
+            if k == 0:
+                continue
+            u = np.floor(xx - k * (b - y) / length).astype(np.intp)
+            v = np.floor(yy + k * (a - x) / length).astype(np.intp)
+            valid = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+            g[valid] += raw[v[valid], u[valid]]
+            counts += valid
+        g /= counts
+    return np.linspace(0, length, n), xs, ys, g
+
+
+def region_stats(raw, rect):
+    x, y, a, b = map(int, rect)
+    if not (0 <= x < a <= raw.shape[1] and 0 <= y < b <= raw.shape[0]):
+        raise ValueError("Выделите прямоугольник в пределах кадра")
+    area = raw[y:b, x:a]
+    return (
+        area.size,
+        float(np.mean(area, dtype=np.float64)),
+        float(np.std(area, dtype=np.float64)),
     )
 
 
-def database_connect(path):
-    db = sqlite3.connect(str(path), timeout=30)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    return db
+def contrast(a, b):
+    delta = a[1] - b[1]
+    return delta, 100 * abs(delta) / abs(b[1]) if b[1] else None
 
 
-def initialize_database(path):
-    Path(path).parent.mkdir(exist_ok=True, parents=True)
-    with closing(database_connect(path)) as db:
-        db.executescript("""
-  PRAGMA journal_mode=WAL;
-  CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY,value TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,name TEXT,report_key TEXT,size INTEGER,mtime INTEGER,search_text TEXT);
-  CREATE INDEX IF NOT EXISTS idx_file_key ON files(report_key);
-  CREATE INDEX IF NOT EXISTS idx_name ON files(name);
-  CREATE TABLE IF NOT EXISTS journal(
-  id TEXT PRIMARY KEY,row_number INTEGER,report TEXT,report_key TEXT,control_date TEXT,
-  contractor TEXT,drawing TEXT,line TEXT,joint TEXT,material TEXT,welder TEXT,category TEXT,
-  dimension TEXT,diameter TEXT,thickness TEXT,result TEXT,result_key TEXT,status TEXT,
-  defects TEXT,exposures TEXT,notes TEXT,dno INTEGER,accepted_marks INTEGER,
-  rejected_marks INTEGER,intervals INTEGER,search_text TEXT,original_row TEXT);
-  CREATE INDEX IF NOT EXISTS idx_journal_key ON journal(report_key);
-  CREATE INDEX IF NOT EXISTS idx_journal_result ON journal(result_key);
-  CREATE INDEX IF NOT EXISTS idx_number ON journal(row_number);
-  CREATE TABLE IF NOT EXISTS auto_block(report_key TEXT PRIMARY KEY);
-  CREATE TABLE IF NOT EXISTS match_notes(journal_id TEXT PRIMARY KEY,reason TEXT);
-  CREATE TABLE IF NOT EXISTS archive_meta(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,frames INTEGER,acquired TEXT);
-  CREATE TABLE IF NOT EXISTS links(journal_id TEXT PRIMARY KEY,path TEXT NOT NULL UNIQUE,
-  size INTEGER,mtime INTEGER,confirmed TEXT);
-  """)
+def cnr(a, b):
+    """Descriptive two-ROI metric using population standard deviation of B."""
+    if b[0] < 2 or b[2] <= 0:
+        return None
+    return abs(a[1] - b[1]) / b[2]
 
 
-def read_setting(db, key, default=""):
-    r = db.execute("SELECT value FROM settings WHERE name=?", (key,)).fetchone()
-    return r[0] if r else default
+def enhance(image, mode, strength):
+    """Display-only processing after the engine's windowing. Never write into source."""
+    if not mode or not strength:
+        return image
+    alpha = strength / 100.0
+    if mode == 1:
+        target = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(12, 8)).apply(image)
+    elif mode == 2:
+        base = cv2.GaussianBlur(image, (0, 0), 1.6)
+        detail = np.clip(cv2.subtract(image, base, dtype=cv2.CV_16S), -16, 16)
+        target = cv2.addWeighted(image, 1.0, detail, 1.3, 0, dtype=cv2.CV_8U)
+    elif mode == 3:
+        target = cv2.bilateralFilter(image, 5, 16, 2.0)
+    else:
+        raise ValueError("Неизвестный фильтр")
+    return cv2.addWeighted(image, 1 - alpha, target, alpha, 0)
 
 
-def save_setting(db, key, value):
-    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, str(value)))
-
-
-class OperationCancelled(Exception):
-    pass
-
-
-def checkpoint(cancel):
-    if cancel and cancel.is_set():
-        raise OperationCancelled()
-
-
-def archive_metadata(db, f):
-    """Check acquisition date when available, without decoding pixels."""
-    stamp = (f["size"], f["mtime"])
-    path = f["path"]
-    engine.verify_source(path, stamp)
-    cached = db.execute(
-        "SELECT frames,acquired FROM archive_meta WHERE path=? AND size=? AND mtime=?",
-        (path, *stamp),
-    ).fetchone()
-    if cached:
-        return tuple(cached)
-    frames = engine.build_index(path, [])
-    acquired = ""
-    if frames[0]["kind"] == "dissoft":
-        with open(path, "rb") as src:
-            header = src.read(min(frames[0]["offset"], 65536))
-        # Explicit VR little endian, Acquisition Date (0008,0022).
-        values = re.findall(rb"\x08\x00\x22\x00DA[\x08\x0a]\x00([0-9]{8})", header)
-        if len(values) == 1:
-            acquired = datetime.strptime(values[0].decode(), "%Y%m%d").strftime(
-                "%d.%m.%Y"
+def weld_view(raw, photo, limits, settings, base, mode, strength):
+    """Blend local structure from native GV into the current view. Display only."""
+    if strength <= 0:
+        return base
+    if mode not in (4, 5):
+        raise ValueError("Неизвестный режим шва")
+    fine = mode == 5
+    # Median absolute difference between adjacent pixels, sampled across the image.
+    sample = raw[::5, ::4].astype(np.float32)
+    neighbor = raw[::5, 1::4].astype(np.float32)
+    diff = sample[:, : neighbor.shape[1]] - neighbor
+    sigma = float(np.median(np.abs(diff))) / 0.953872 if diff.size else 0.0
+    span = max(float(limits[1] - limits[0]), 1e-10)
+    floor = max(sigma, span / 1200)
+    sign = (-1 if photo == "MONOCHROME1" else 1) * (-1 if settings["negative"] else 1)
+    result = np.empty_like(base)
+    # Bounded scratch space for large exposures. Overlap covers all local kernels.
+    radius = 10 if fine else 26
+    margin = 4 * radius + 16
+    h, w = raw.shape
+    alpha = min(100, strength) / 100
+    for start in range(0, h, 1024):
+        for left in range(0, w, 2048):
+            end = min(start + 1024, h)
+            right = min(left + 2048, w)
+            y = max(0, start - margin)
+            x = max(0, left - margin)
+            block = raw[y : end + margin, x : right + margin].astype(np.float32)
+            smooth = cv2.GaussianBlur(block, (0, 0), 0.95 if fine else 1.65)
+            # Three box passes approximate a wide Gaussian with no resize seams.
+            trend = smooth
+            for _ in range(3):
+                trend = cv2.blur(trend, (2 * radius + 1,) * 2)
+            band = smooth - trend
+            broad = cv2.GaussianBlur(band, (0, 0), 1.85 if fine else 3.2)
+            residual = band - broad
+            noise2 = (floor * (0.62 if fine else 0.43)) ** 2
+            band = broad + residual * (
+                residual * residual / (residual * residual + noise2)
             )
-    engine.verify_source(path, stamp)
-    db.execute(
-        "INSERT OR REPLACE INTO archive_meta VALUES(?,?,?,?,?)",
-        (path, *stamp, len(frames), acquired),
-    )
-    return len(frames), acquired
-
-
-def match_archive(db, progress, cancel):
-    # NULL means computed link. Existing manual timestamps are preserved.
-    db.execute("DELETE FROM links WHERE confirmed IS NULL")
-    db.execute("DELETE FROM match_notes")
-    db.execute("DELETE FROM archive_meta WHERE path NOT IN (SELECT path FROM files)")
-    pairs = db.execute("""
-        WITH jkeys AS (SELECT report_key, count(*) n FROM journal
-                       WHERE report_key<>'' GROUP BY report_key),
-             fkeys AS (SELECT report_key, count(*) n FROM files
-                       WHERE report_key<>'' GROUP BY report_key)
-        SELECT j.id,j.report_key,j.exposures,j.control_date,f.path,f.size,f.mtime,f.name,
-               b.report_key blocked,l.path occupied
-        FROM journal j JOIN jkeys jk ON jk.report_key=j.report_key AND jk.n=1
-        JOIN fkeys fk ON fk.report_key=j.report_key AND fk.n=1
-        JOIN files f ON f.report_key=j.report_key
-        LEFT JOIN auto_block b ON b.report_key=j.report_key
-        LEFT JOIN links l ON l.path=f.path
-        WHERE NOT EXISTS (SELECT 1 FROM links m WHERE m.journal_id=j.id)
-    """).fetchall()
-    linked = 0
-    for i, f in enumerate(pairs):
-        checkpoint(cancel)
-        if not i % 25:
-            progress(i, len(pairs), "Сверка DCM и журнала")
-        why = ""
-        if f["blocked"]:
-            why = "Связь снята вручную"
-        elif f["occupied"]:
-            why = "Файл уже привязан вручную"
-        else:
-            try:
-                count, acquired = archive_metadata(db, f)
-            except (sqlite3.Error, MemoryError):
-                raise
-            except Exception as exc:
-                why = "Проверьте DCM: " + str(exc)[:120]
-            else:
-                v = f["exposures"]
-                day = f["control_date"]
-                if v and (not v.isdecimal() or len(v) > 6 or int(v) != count):
-                    why = f"Экспозиции: журнал {v}, DCM {count}"
-                elif acquired and day and acquired != day:
-                    why = f"Дата: журнал {day}, DCM {acquired}"
-                elif Path(f["name"]).stem.isdecimal() and not (acquired and day):
-                    why = "Для числового имени нужна совпадающая дата"
-        if why:
-            db.execute("INSERT INTO match_notes VALUES(?,?)", (f["id"], why))
-        else:
-            db.execute(
-                "INSERT INTO links VALUES(?,?,?,?,NULL)",
-                (f["id"], f["path"], f["size"], f["mtime"]),
+            # Reduce gain on steep transitions, including labels and edges.
+            rms = cv2.blur(band * band, (2 * radius + 1,) * 2)
+            z = band / np.sqrt(rms * 0.52 + (floor * (2.1 if fine else 2.65)) ** 2)
+            detail = 128 + sign * 98 * np.tanh(z)
+            sl = np.s_[start:end, left:right]
+            local = detail[start - y : end - y, left - x : right - x]
+            # Retain underlying brightness at maximum setting.
+            weight = alpha * 0.78
+            result[sl] = cv2.addWeighted(
+                base[sl], 1 - weight, local, weight, 0, dtype=cv2.CV_8U
             )
-            linked += 1
-    checkpoint(cancel)
-    save_setting(db, "auto_match_v1", "1")
-    return f"Автосвязей: {linked}. Без связи при совпадении номера: " + str(
-        db.execute("""
-        SELECT count(*) FROM journal j WHERE report_key<>'' AND EXISTS
-        (SELECT 1 FROM files f WHERE f.report_key=j.report_key)
-        AND NOT EXISTS(SELECT 1 FROM links l WHERE l.journal_id=j.id)""").fetchone()[0]
-    )
-
-
-def refresh_matches(db_path, progress, cancel):
-    with closing(database_connect(db_path)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        return match_archive(db, progress, cancel)
-
-
-def archive_roots(db):
-    value = read_setting(db, "archive_roots")
-    if value:
-        return json.loads(value)
-    old = read_setting(db, "archive_folder")
-    return [old] if old else []
-
-
-class FolderList(QListWidget):
-    def __init__(self):
-        super().__init__()
-        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DropOnly)
-
-    def append_paths(self, paths):
-        seen = {os.path.normcase(p) for p in self.values()}
-        for p in paths:
-            p = os.path.abspath(p)
-            key = os.path.normcase(p)
-            if key not in seen:
-                self.addItem(p)
-                self.item(self.count() - 1).setToolTip(p)
-                seen.add(key)
-
-    def values(self):
-        return [self.item(i).text() for i in range(self.count())]
-
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-
-    def dragMoveEvent(self, event):
-        self.dragEnterEvent(event)
-
-    def dropEvent(self, event):
-        self.append_paths(
-            u.toLocalFile()
-            for u in event.mimeData().urls()
-            if u.isLocalFile() and os.path.isdir(u.toLocalFile())
-        )
-        event.acceptProposedAction()
-
-
-class FolderDialog(QDialog):
-    def __init__(self, parent, roots, title, action, archive=False):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.resize(685, 385)
-        layout = QVBoxLayout(self)
-        heading = QLabel("Папки DCM    /    Включая все вложенные папки")
-        heading.setStyleSheet("font-size:17px;font-weight:bold;color:#63e2c6")
-        layout.addWidget(heading)
-        layout.addWidget(
-            QLabel(
-                "Перетащите папки из Проводника или добавляйте их по одной. Только .dcm в любом регистре."
-            )
-        )
-        self.paths = FolderList()
-        self.paths.append_paths(roots)
-        layout.addWidget(self.paths)
-        if archive:
-            hint = QLabel(
-                "Индекс будет обновлён по этому списку. Связи с отсутствующими и изменёнными файлами будут удалены. Исходные DCM и карточки сохранятся."
-            )
-            hint.setWordWrap(True)
-            layout.addWidget(hint)
-        row = QHBoxLayout()
-        layout.addLayout(row)
-        for text, callback in [
-            ("+ Добавить папку", self.pick),
-            ("Убрать", self.remove),
-            ("Очистить список", self.paths.clear),
-            ("Отмена", self.reject),
-            (action, self.accept),
-        ]:
-            b = QPushButton(text)
-            b.setAutoDefault(False)
-            b.clicked.connect(callback)
-            if text == action:
-                b.setStyleSheet("background:#176859;color:white;font-weight:bold")
-            row.addWidget(b)
-        row.insertStretch(3, 1)
-
-    def pick(self):
-        roots = self.paths.values()
-        p = QFileDialog.getExistingDirectory(
-            self, "Добавить папку DCM", os.path.dirname(roots[-1]) if roots else ""
-        )
-        if p:
-            self.paths.append_paths([p])
-
-    def remove(self):
-        for i in sorted(
-            (idx.row() for idx in self.paths.selectedIndexes()), reverse=True
-        ):
-            self.paths.takeItem(i)
-
-    def accept(self):
-        if self.paths.count():
-            super().accept()
-        else:
-            QMessageBox.information(self, APP_NAME, "Добавьте хотя бы одну папку.")
-
-
-def choose_roots(parent, roots, title, action, archive=False):
-    d = FolderDialog(parent, roots, title, action, archive)
-    result = d.paths.values() if d.exec() else []
-    d.deleteLater()
     return result
 
 
-def discover_dcm(folders, progress=None, cancel=None, strict=True):
-    """Return canonical roots, file stamps and skip count. No pixel decoding."""
-    if isinstance(folders, (str, os.PathLike)):
-        folders = [folders]
-    roots = {}
-    seen = set()
-    records = {}
-    skipped = 0
-    for folder in folders:
-        checkpoint(cancel)
-        root = str(Path(folder).resolve(strict=True))
-        if not os.path.isdir(root):
-            raise NotADirectoryError(root)
-        roots[os.path.normcase(root)] = root
-    if not roots:
-        raise ValueError("Не выбраны папки")
-    pending = list(roots.values())
-    while pending:
-        checkpoint(cancel)
-        folder = pending.pop()
-        key = os.path.normcase(folder)
-        if key in seen:
-            continue
-        seen.add(key)
-        if progress and (len(seen) == 1 or len(seen) % 100 == 0):
-            progress(0, 0, f"Папок: {len(seen)} · DCM: {len(records)}")
-        try:
-            with os.scandir(folder) as entries:
-                for e in entries:
-                    checkpoint(cancel)
-                    try:
-                        if e.is_dir(follow_symlinks=False):
-                            if e.is_symlink() or (
-                                os.name == "nt"
-                                and e.stat(follow_symlinks=False).st_file_attributes
-                                & 0x400
-                            ):
-                                continue
-                            pending.append(e.path)
-                            continue
-                        if not e.name.lower().endswith(".dcm") or len(e.name) <= 4:
-                            continue
-                        if not e.is_file(follow_symlinks=False) or e.is_symlink():
-                            skipped += 1
-                            continue
-                        st = e.stat(follow_symlinks=False)
-                        if st.st_size <= 0 or (
-                            os.name == "nt" and st.st_file_attributes & 0x400
-                        ):
-                            skipped += 1
-                            continue
-                        records[e.path] = (st.st_size, st.st_mtime_ns)
-                        if progress and len(records) % 500 == 0:
-                            progress(0, 0, f"Папок: {len(seen)} · DCM: {len(records)}")
-                    except OSError:
-                        if strict:
-                            raise
-                        skipped += 1
-        except OSError:
-            if strict:
-                raise
-            skipped += 1
-    checkpoint(cancel)
-    return list(roots.values()), records, skipped
+def render_filtered(mode, strength, *args):
+    base = dv.process_image(*args)
+    if mode == 6 and strength:
+        return VisionPreview.vision_preview(args[0], args[1], base, strength / 100.0)
+    if mode in (4, 5):
+        return weld_view(*args[:4], base, mode, strength)
+    return enhance(base, mode, strength)
 
 
-def scan_archive(db_path, folder, progress, cancel):
-    try:
-        roots, files, skipped = discover_dcm(folder, progress, cancel)
-    except OSError as exc:
-        raise ValueError(f"Ошибка доступа. Прежний индекс сохранён.\n{exc}") from exc
-    records = {}
-    for path, (size, stamp) in files.items():
-        checkpoint(cancel)
-        key = os.path.normcase(path)
-        name = os.path.basename(path)
-        records[key] = (
-            key,
-            name,
-            file_report_key(name[:-4]),
-            size,
-            stamp,
-            normalize_text(name),
+def _feature_weight(plane, minimum):
+    """Protect local extrema and edges relative to nearby high frequency variation."""
+    low = cv2.GaussianBlur(plane, (17, 17), 2.45)
+    diff = cv2.absdiff(plane, low)
+    # Winsorize before estimating background fluctuations near isolated points.
+    rough = cv2.blur(diff, (21, 21))
+    sigma = cv2.blur(np.minimum(diff, rough * 2.35), (21, 21))
+    sigma = np.maximum(sigma * 1.28, minimum)
+    # An isolated bright/dark point may be just one pixel wide.
+    peak = diff / sigma
+    sm = cv2.GaussianBlur(plane, (5, 5), 0.8)
+    gx = cv2.Sobel(sm, cv2.CV_32F, 1, 0, scale=0.125)
+    gy = cv2.Sobel(sm, cv2.CV_32F, 0, 1, scale=0.125)
+    grad = cv2.magnitude(gx, gy)
+    avg = cv2.blur(grad, (21, 21))
+    score = np.maximum(peak, grad / np.maximum(1.38 * avg, minimum))
+    protection = np.clip((score - 1.35) / 1.5, 0.0, 1.0)
+    protection *= protection * (3.0 - 2.0 * protection)
+    return protection, low
+
+
+def suppress_grain(image, raw, amount):
+    """Optional final display pass. No frame averaging or interpolation between exposures."""
+    if not amount:
+        return image
+    if image.shape != raw.shape or image.ndim != 2 or image.dtype != np.uint8:
+        raise ValueError("Неверная геометрия или тип изображения")
+    height, width = image.shape
+    out = np.empty_like(image)
+    # Halo exceeds the combined support of smoothing, noise estimate and dilation.
+    pad = 36
+    mix = 0.85 * min(100, max(0, int(amount))) / 100.0
+    for y in range(0, height, 640):
+        for x in range(0, width, 1536):
+            top, left = max(0, y - pad), max(0, x - pad)
+            bottom, right = min(height, y + 640), min(width, x + 1536)
+            block = np.s_[top : bottom + pad, left : right + pad]
+            src = image[block].astype(np.float32)
+            guard, _ = _feature_weight(raw[block].astype(np.float32), 1.0e-10)
+            visible, low = _feature_weight(src, 0.65)
+            guard = np.maximum(guard, visible)
+            guard = np.maximum(guard, 0.35 * cv2.dilate(guard, None))
+            # Bound every correction in display levels, never rewrite the source.
+            delta = np.clip(low - src, -18.0, 18.0) * (1.0 - guard) * mix
+            dst = np.clip(np.rint(src + delta), 0, 255).astype(np.uint8)
+            out[y:bottom, x:right] = dst[
+                y - top : bottom - top, x - left : right - left
+            ]
+    return out
+
+
+def render_quiet(amount, mode, strength, *args):
+    normal = render_filtered(mode, strength, *args)
+    return suppress_grain(normal, args[0], amount)
+
+
+def render_inside(original, tracks, width, amount, mode, strength, *args):
+    if not tracks:
+        return original.copy()
+    processed = render_quiet(amount, mode, strength, *args)
+    return WeldTools.local_image(processed, original, tracks, width)
+
+
+def number(v):
+    return f"{v:.2f}".replace(".", ",") if v is not None else "—"
+
+
+def export_profile(path, data, scale, frame, index, width=1):
+    path = Path(path)
+    if path.suffix.lower() != ".csv":
+        raise ValueError("Выберите расширение .csv")
+    with path.open("x", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream, delimiter=";")
+        writer.writerow(
+            [
+                "Экспозиция",
+                "Линия",
+                "Расстояние px",
+                "Расстояние мм",
+                "X px",
+                "Y px",
+                "GV" if width == 1 else f"Среднее GV, полоса {width} px",
+            ]
         )
-    if not records:
-        raise ValueError("Нет доступных DCM. Индекс сохранён.")
-    with closing(database_connect(db_path)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("DELETE FROM files")
-        rows = list(records.values())
-        for i in range(0, len(rows), 500):
-            checkpoint(cancel)
-            db.executemany("INSERT INTO files VALUES(?,?,?,?,?,?)", rows[i : i + 500])
-            progress(min(i + 500, len(rows)), len(rows), "Сохранение индекса")
-        db.execute(
-            """DELETE FROM links WHERE NOT EXISTS
-  (SELECT 1 FROM files f WHERE f.path=links.path AND f.size=links.size AND f.mtime=links.mtime)"""
-        )
-        summary = match_archive(db, progress, cancel)
-        save_setting(db, "archive_folder", roots[0])
-        save_setting(db, "archive_roots", json.dumps(roots, ensure_ascii=False))
-        save_setting(db, "archive_updated", time_now())
-        checkpoint(cancel)
-    return f"В индексе {len(rows)} DCM. Пропущено {skipped}. {summary}"
-
-
-def workbook_sheets(path):
-    with closing(
-        load_workbook(path, read_only=True, data_only=True, keep_links=False)
-    ) as book:
-        return [s.title for s in book.worksheets]
-
-
-def convert_excel_row(values, number, source, sheet):
-    c = ([clean_text(x) for x in values] + [""] * 26)[:26]
-    line, joint, result, report, u = c[5], c[9], c[17], c[18], c[20]
-    if re.search("ЗАКЛЮЧЕН|НОМЕР", normalize_text(report)):
-        return
-    if normalize_text(line) in ("ЛИНИЯ", "№ ЛИНИИ") or normalize_text(joint) in (
-        "СТЫК",
-        "№ СТЫКА",
-    ):
-        return
-    if not report and not (line and joint and (result or u)):
-        return
-    original = json.dumps(c, ensure_ascii=False)
-    identity = f"{normalized_path(source)}|{sheet}|{number}|{original}"
-    key = hashlib.sha256(identity.encode()).hexdigest()
-    return (
-        key,
-        number,
-        report,
-        report_key(report),
-        c[2],
-        c[1],
-        c[3],
-        line,
-        joint,
-        c[6],
-        c[7],
-        c[8],
-        c[10],
-        c[13] or c[11],
-        c[14],
-        result,
-        normalize_text(result),
-        c[19],
-        u,
-        c[21],
-        c[22],
-        *defect_summary(u).values(),
-        normalize_text(" | ".join(c)),
-        original,
-    )
-
-
-def import_excel(db_path, path, sheet, progress, cancel):
-    path = Path(path).resolve()
-    if path.suffix.lower() != ".xlsx":
-        raise ValueError("Выберите XLSX")
-    stamp = file_signature(path)
-    with (
-        closing(
-            load_workbook(path, read_only=True, data_only=True, keep_links=False)
-        ) as book,
-        closing(database_connect(db_path)) as db,
-        db,
-    ):
-        ws = book[sheet]
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("DELETE FROM journal")
-        count = recognized = 0
-        insert = "INSERT INTO journal VALUES(" + ",".join(["?"] * 27) + ")"
-        for i, values in enumerate(ws.iter_rows(max_col=26, values_only=True), 1):
-            checkpoint(cancel)
-            row = convert_excel_row(values, i, path, sheet)
-            if row:
-                db.execute(insert, row)
-                count += 1
-                recognized += bool(row[3])
-            if i % 100 == 0:
-                progress(i, ws.max_row or 0, f"Строк обработано: {i}")
-        if not recognized:
-            raise ValueError(
-                "В S нет номеров TPI-РК-… Проверьте лист и столбцы A–Z. Прежний журнал сохранён."
+        for d, x, y, g in zip(*data):
+            writer.writerow(
+                [
+                    frame,
+                    index,
+                    str(float(d)).replace(".", ","),
+                    str(float(d * scale)).replace(".", ",") if scale > 0 else "",
+                    int(x),
+                    int(y),
+                    str(float(g)).replace(".", ","),
+                ]
             )
-        db.execute("DELETE FROM links WHERE journal_id NOT IN (SELECT id FROM journal)")
-        summary = match_archive(db, progress, cancel)
-        save_setting(db, "excel_path", path)
-        save_setting(db, "excel_sheet", sheet)
-        save_setting(db, "excel_updated", time_now())
-        engine.verify_source(path, stamp)
-        checkpoint(cancel)
-    return f"Лист «{sheet}». Импортировано {count}, распознано номеров {recognized}. {summary}"
 
 
-HEADERS = "№|Подрядчик|Дата контроля|№ чертежа|Сцепка|№ линии|Материал|Клеймо|Категория|№ стыка|Типоразмер|L|M|N|O|Тип соединения|Способ сварки|Результат|№ заключения|Статус|Обнаруженные дефекты|Количество|Примечание|Вид контроля|Плёнка / цифра|Реестр|Связанный DCM".split(
-    "|"
-)
+# Local indication review · © Алексей Ефесов
+FIELDS = ("", "round", "edge", "centre")
+PALETTE = {"pending": "#ffb960", "positive": "#50e5b3", "negative": "#ff818b"}
+STATUS = {"pending": "На проверке", "positive": "Подтверждено", "negative": "Отклонено"}
+KEY = "indication_reviews_v1"
 
 
-def write_excel_export(rows, target, cancel=None):
+def review_counts(rows):
+    from collections import Counter
+    yes = [r for r in rows if r["status"] == "positive"]
+    return dict(frames=len({r["exposure"] for r in rows}), positive=len(yes),
+                manual=sum(r["mode"] == "manual" for r in yes),
+                negative=sum(r["status"] == "negative" for r in rows),
+                classes=dict(Counter(r.get("class_code") or "Без класса" for r in yes)))
+
+
+def export_file(target, source, stamp, frames, rows):
+    """Export a portable manifest. No pixels, local paths or journal data."""
     target = Path(target)
-    if target.suffix.lower() != ".xlsx" or target.exists():
-        raise ValueError("Выберите новое имя XLSX. Существующие файлы защищены.")
-    book = Workbook(write_only=True)
-    page = book.create_sheet("Архив РК")
-    page.freeze_panes = "A2"
-    header = []
-    for title in HEADERS:
-        cell = WriteOnlyCell(page, value=title)
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="8B2020")
-        header.append(cell)
-    page.append(header)
-    count = 0
-    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
-        out = Path(temp) / "export.xlsx"
+    if target.suffix.lower() != ".json" or target.exists():
+        raise ValueError("Укажите новое имя файла .json")
+    dv.verify_source(source, stamp)
+    sha = hashlib.sha256()
+    with open(source, "rb") as f:
+        for chunk in iter(lambda: f.read(2**20), b""):
+            sha.update(chunk)
+    dv.verify_source(source, stamp)
+    result = dict(
+        version=VERSION,
+        source=Path(source).name,
+        sha256=sha.hexdigest(),
+        coordinates="original pixels [x0,y0,x1,y1), exposure starts at 1",
+        statistics=review_counts(rows),
+        scope="Reviewed suggestions and confirmed manual boxes only. Negative rejects this proposal only. Other pixels are unlabeled.",
+        exposures=frames,
+        reviews=rows,
+    )
+    with target.open("x", encoding="utf-8") as out:
         try:
-            for row in rows:
-                checkpoint(cancel)
-                cells = []
-                for val in json.loads(row["original_row"]) + [row["linked_path"] or ""]:
-                    cell = WriteOnlyCell(page, value=str(val))
-                    cell.data_type = "s"
-                    cells.append(cell)
-                page.append(cells)
-                count += 1
-        finally:
-            book.save(out)
-            book.close()
-        checkpoint(cancel)
-        # Exclusive creation also protects files created during the export.
-        import shutil
-
-        with target.open("xb") as dest:
-            try:
-                with out.open("rb") as src:
-                    shutil.copyfileobj(src, dest)
-                dest.flush()
-                checkpoint(cancel)
-            except BaseException:
-                dest.close()
-                target.unlink(missing_ok=True)
-                raise
-    return count
+            json.dump(result, out, ensure_ascii=False, indent=2, allow_nan=False)
+        except Exception:
+            out.close()
+            target.unlink(missing_ok=True)
+            raise
+    return len(rows)
 
 
-class MeasurementCanvas(engine.ImageCanvas):
-    measurement_scale = 0.0
-    show_measurements = True
+def gap_value(line, scale):
+    pixels = math.dist(line[:2], line[2:])
+    value = pixels * scale
+    if not (pixels > 0 and scale > 0 and math.isfinite(value)):
+        return None
+    return dict(line=list(line), scale=scale, pixels=pixels, mm=value,
+                range_mm=[1.5, 3.0], within_range=1.5 <= value <= 3.0,
+                saved_utc=datetime.now(timezone.utc).isoformat())
+
+def gap_text(gap):
+    label = "в диапазоне" if gap["within_range"] else "вне диапазона"
+    return (f"H = {gap['mm']:.5f} мм · {label}\n"
+            f"{gap['pixels']:.2f} px × {gap['scale']:.8f} мм/px\n"
+            "Ориентир 1,50–3,00 мм включительно • Сравнение до округления").replace(".", ",")
+
+def manifest(w):
+    frames = []
+    rows = []
+    for i, (frame, record) in enumerate(zip(w.frames, w.record["frames"]), 1):
+        frames.append(
+            dict(
+                exposure=i,
+                width=frame["width"],
+                height=frame["height"],
+                photo=frame["photo"],
+            )
+        )
+        gap = record.get("thermal_gap")
+        if gap and gap["scale"] == record["scale"] and gap["line"] in record["lines"]:
+            frames[-1]["manual_gap"] = dict(gap)
+        for entry in record.get(KEY, {}).values():
+            if entry["status"] in ("positive", "negative"):
+                rows.append(dict(entry, exposure=i))
+    return frames, rows
+
+
+def badge(text, color):
+    a = QLabel(text)
+    a.setStyleSheet("font-size:11px;font-weight:600;color:" + color)
+    return a
+
+
+class Review:
+    def __init__(self, w, head, icon):
+        self.w = w
+        self.v = w.view
+        self.v.review = self
+        self.active = False
+        self.idx = -1
+        self.items = []
+        self.token = None
+        self.toggle = QPushButton("Проверка")
+        self.toggle.setIcon(icon("M3 12l6 6 12-13", "#61e3c2"))
+        self.toggle.setCheckable(True)
+        self.toggle.toggled.connect(self.open)
+        head.insertWidget(head.indexOf(w.gv_button) + 1, self.toggle)
+        self.panel = QScrollArea()
+        self.panel.setWidgetResizable(True)
+        self.panel.setMinimumWidth(264)
+        page = QWidget()
+        self.panel.setWidget(page)
+        w.inspector.layout().addWidget(self.panel)
+        self.panel.hide()
+        col = QVBoxLayout(page)
+        col.setContentsMargins(10, 9, 10, 9)
+        col.setSpacing(9)
+
+        def row(*widgets):
+            line = QHBoxLayout()
+            for item in widgets:
+                line.addWidget(item)
+            col.addLayout(line)
+
+        title = QLabel("Проверка меток")
+        title.setStyleSheet("font-size:18px;font-weight:600;color:#eef6ff")
+        row(title, w.button("×", self.toggle.click))
+        self.mode = QComboBox()
+        self.level = QComboBox()
+        for proxy, original in (
+            (self.mode, w.screen_mode),
+            (self.level, w.sensitivity_mode),
+        ):
+            proxy.addItems([original.itemText(i) for i in range(original.count())])
+            proxy.setCurrentIndex(original.currentIndex())
+            proxy.currentIndexChanged.connect(original.setCurrentIndex)
+            original.currentIndexChanged.connect(proxy.setCurrentIndex)
+            col.addWidget(proxy)
+        self.add_box = w.button("+  Обвести вручную", self.start_manual)
+        self.add_box.setStyleSheet("QPushButton:enabled{color:#62e8c6;background:#173334;border:1px solid #296661}")
+        col.addWidget(self.add_box)
+        self.zoom = w.button("К метке", self.focus)
+        row(self.zoom, w.button("К шву", w.fit_weld), w.button("Весь кадр", w.fit_view))
+        self.summary = QLabel()
+        col.addWidget(self.summary)
+        self.progress = QProgressBar()
+        self.progress.setFixedHeight(5)
+        self.progress.setTextVisible(False)
+        self.progress.setStyleSheet(
+            "QProgressBar{border:0;background:#293946} QProgressBar::chunk{background:#52d9b8}"
+        )
+        col.addWidget(self.progress)
+        self.prev = w.button("‹", lambda: self.step(-1))
+        self.next = w.button("›", lambda: self.step(1))
+        for b in (self.prev, self.next):
+            b.setFixedWidth(36)
+        self.counter = QLabel()
+        self.counter.setAlignment(Qt.AlignCenter)
+        row(self.prev, self.counter, self.next)
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setFixedHeight(156)
+        self.preview.setStyleSheet("background:#090f16;border-radius:6px;color:#90a4bb")
+        self.preview.setWordWrap(True)
+        col.addWidget(self.preview)
+        self.coords = badge("", "#a7bcd1")
+        col.addWidget(self.coords)
+        self.klass = QComboBox()
+        self.klass.addItem("Индикация без класса", None)
+        for label in dv.DEFECT_TYPES:
+            if label.split()[0] in (
+                "Aa",
+                "Ab",
+                "Ac",
+                "Da",
+                "Db",
+                "Dc",
+                "Ea",
+                "Eb",
+                "Ec",
+                "Fa",
+                "Fb",
+                "Fc",
+                "Fd",
+                "OTHER",
+            ):
+                self.klass.addItem(label, label.split()[0])
+        self.klass.addItem("H — тепловой зазор", "H")
+        col.addWidget(self.klass)
+        self.accept = w.button("✓  Подтвердить", lambda: self.decide("positive"))
+        self.reject = w.button("×  Отклонить", lambda: self.decide("negative"))
+        for b, bg, fg in [
+            (self.accept, "#15483f", "#80f4cb"),
+            (self.reject, "#482833", "#ffabb0"),
+        ]:
+            b.setStyleSheet(
+                "QPushButton:enabled{background:"
+                + bg
+                + ";color:"
+                + fg
+                + ";border:1px solid "
+                + bg
+                + ";font-weight:bold;padding:7px 4px}QPushButton:hover{border-color:white}"
+            )
+        row(self.accept, self.reject)
+        self.clear = w.button("Снять решение", lambda: self.decide("pending"))
+        self.skip = w.button("К новой метке", self.pending)
+        row(self.clear, self.skip)
+        self.note = w.label(
+            "ЛКМ — выбор, ПКМ — решение. Класс выберите до подтверждения. Отказ касается только подсказки. Удерживайте пробел на снимке для сверки."
+        )
+        self.note.setStyleSheet("color:#97abc1;font-size:12px")
+        self.totals = w.label()
+        self.totals.setStyleSheet("color:#b6dfeb;background:#142332;padding:8px;border-radius:5px")
+        col.addWidget(self.totals)
+        col.addWidget(self.note)
+        col.addStretch()
+        self.output = w.button("Экспорт разметки DCM  ·  JSON", self.export)
+        col.addWidget(self.output)
+        self.sync()
+
+    def start_manual(self):
+        if not self.active or self.w.raw is None:
+            return
+        if self.v.picking == "manual":
+            self.w.tool("pan")
+            return
+        self.w.tool("roi")
+        self.v.picking = "manual"
+        self.draw_token = self.w.frame_token
+        self.add_box.setText("Отмена · ПКМ")
+        self.v.setFocus()
+        self.w.statusBar().showMessage("Обведите одну индикацию мышью. ПКМ — отмена.")
+
+    def finish_manual(self, data):
+        w = self.w
+        w.tool("pan")
+        token = self.draw_token
+        if not self.active or w.raw is None or token != w.frame_token or w.space_held:
+            return
+        x, y, a, b = map(int, data)
+        h, width = w.raw.shape
+        if not (0 <= x < a <= width and 0 <= y < b <= h):
+            return
+        box = [x, y, a, b]
+        key = "manual:" + ",".join(map(str, box))
+        if key in self.records():
+            self.sync_keep(key)
+            return
+        for other, entry in self.records().items():
+            if entry["bbox"] == box:
+                w.info_message("Для этих координат уже есть решение. Проверьте прежнюю метку.")
+                return
+        labels = [self.klass.itemText(i) for i in range(1, self.klass.count())]
+        choice, ok = QInputDialog.getItem(w, "Подтвердить ручную метку",
+            f"Экспозиция {w.index+1} · {a-x} × {b-y} px\nВыберите класс. OK сохранит подтверждённую область.",
+            labels, 0, False)
+        if not ok or not self.active or token != w.frame_token:
+            return
+        try:
+            dv.verify_source(w.path, w.stamp)
+        except Exception as exc:
+            w.error(exc)
+            return
+        fr = w.current_record()
+        prev = fr.get(KEY, {})
+        entry = dict(mode="manual", bbox=box, class_code=self.klass.itemData(labels.index(choice)+1),
+                     status="positive", updated=datetime.now(timezone.utc).isoformat(), version=VERSION)
+        fr[KEY] = {**prev, key: entry}
+        if not w.save_record():
+            fr[KEY] = prev
+            w.mark_dirty()
+        self.sync_keep(key)
+
+    def update_counts(self):
+        if not self.w.record:
+            self.totals.clear()
+            return
+        frames, rows = manifest(self.w)
+        s = review_counts(rows)
+        classes = "   ".join(f"{k} × {v}" for k, v in sorted(s["classes"].items()))
+        self.totals.setText(
+            f"DCM   ·   С решениями {s['frames']} из {len(frames)}\n"
+            f"Подтверждено {s['positive']}   ·   Вручную {s['manual']}\n"
+            f"Отклонено подсказок {s['negative']}\n" + classes)
+
+    def open(self, on):
+        w = self.w
+        self.active = on
+        w.inspector.show()
+        w.section.setVisible(not on)
+        w.tabs.setVisible(not on)
+        self.panel.setVisible(on)
+        if on:
+            w.edit_band.setChecked(False)
+            w.tool("pan")
+            self.previous = (
+                w.weld_button.isChecked(),
+                w.screen_mode.currentIndex(),
+                w.sensitivity_mode.currentIndex(),
+            )
+            w.weld_button.setChecked(True)
+            if not self.mode.currentIndex():
+                self.mode.setCurrentIndex(1)
+        else:
+            w.cancel_pick()
+            weld, mode, level = self.previous
+            w.screen_mode.setCurrentIndex(mode)
+            w.sensitivity_mode.setCurrentIndex(level)
+            w.weld_button.setChecked(weld)
+        self.sync()
+
+    def records(self):
+        return (self.w.current_record() or {}).get(KEY, {})
+
+    def sync(self):
+        w = self.w
+        v = self.v
+        keep = self.items[self.idx][0] if self.idx >= 0 and self.token and self.token[0] == w.frame_token else None
+        self.idx = -1
+        self.items = []
+        self.token = None
+        v.update()
+        if not self.active:
+            return
+        mode = v.mark_kind
+        self.add_box.setEnabled(w.raw is not None)
+        self.update_counts()
+        if w.raw is not None and w.current_record() is not None:
+            self.token = (w.frame_token, w.hint_key)
+            h, b = w.raw.shape
+            for x, y, dx, dy in (v.suggestions if mode else ()):
+                box = [
+                    max(0, int(x)),
+                    max(0, int(y)),
+                    min(b, int(x + dx)),
+                    min(h, int(y + dy)),
+                ]
+                key = FIELDS[mode] + ":" + ",".join(map(str, box))
+                self.items.append((key, box))
+            self.items.sort(
+                key=lambda t: (
+                    (t[1][1], t[1][0])
+                    if v.weld_tracks and v.weld_tracks[0]
+                    else (t[1][0], t[1][1])
+                )
+            )
+            known = {k for k, _ in self.items}
+            for k, entry in self.records().items():
+                if entry["mode"] in ("manual", FIELDS[mode]) and k not in known:
+                    self.items.append((k, entry["bbox"]))
+        self.select(next((i for i, (k, _) in enumerate(self.items) if k == keep), 0))
+
+    def status(self, key):
+        return self.records().get(key, {}).get("status", "pending")
+
+    def select(self, i):
+        w = self.w
+        n = len(self.items)
+        self.idx = i % n if n else -1
+        self.v.update()
+        states = [self.status(k) for k, _ in self.items]
+        yes = states.count("positive")
+        no = states.count("negative")
+        self.summary.setText(
+            f'<b style="color:#50e5b3">✓ {yes}</b>&nbsp;&nbsp;&nbsp;<b style="color:#ff818b">× {no}</b>&nbsp;&nbsp;&nbsp;<span style="color:#ffbf69">Осталось {n-yes-no}</span>'
+        )
+        self.progress.setRange(0, max(n, 1))
+        self.progress.setValue(yes + no)
+        for b in (
+            self.zoom,
+            self.klass,
+            self.prev,
+            self.next,
+            self.accept,
+            self.reject,
+        ):
+            b.setEnabled(bool(n))
+        self.skip.setEnabled(yes + no < n)
+        self.clear.setText("Снять решение")
+        self.clear.setEnabled(False)
+        self.output.setEnabled(w.record is not None)
+        self.klass.setCurrentIndex(0)
+        if not n:
+            self.counter.setText("Нет меток")
+            self.coords.clear()
+            msg = (
+                "Откройте снимок"
+                if w.raw is None
+                else (
+                    "Включите поиск"
+                    if not self.mode.currentIndex()
+                    else (
+                        w.hint_label.text()
+                        if self.v.weld_tracks
+                        else w.weld_note.text()
+                    )
+                )
+            )
+            self.preview.setText(msg or "Нет подсказок в этой зоне")
+            return
+        k, box = self.items[self.idx]
+        if k.startswith("manual:"):
+            self.reject.setEnabled(False)
+            self.clear.setText("Удалить рамку")
+        st = self.status(k)
+        self.clear.setEnabled(st != "pending")
+        label = self.records().get(k, {}).get("class_code")
+        if label:
+            self.klass.setCurrentIndex(max(0, self.klass.findData(label)))
+        self.counter.setText(
+            f'<b>{self.idx+1} / {n}</b>&nbsp;&nbsp;&nbsp;<span style="color:{PALETTE[st]}">{STATUS[st]}</span>'
+        )
+        x, y, a, b = box
+        cx = (x + a) // 2
+        cy = (y + b) // 2
+        half = max(28, (max(a - x, b - y) * 3) // 4)
+        l = max(0, cx - half)
+        t = max(0, cy - half)
+        chip = w.raw[t : cy + half, l : cx + half]
+        low, high = np.percentile(chip, [1, 99])
+        img = dv.display8(
+            dv.normalize_raw(
+                chip, w.frames[w.index]["photo"], (float(low), float(high))
+            )
+        )
+        if self.v.flip_v:
+            img = np.flipud(img)
+        if self.v.flip_h:
+            img = np.fliplr(img)
+        img = np.rot90(img, -int(self.v.rotation // 90))
+        self.preview.setPixmap(
+            QPixmap.fromImage(dv.qimage_gray(img)).scaled(
+                208, 150, Qt.KeepAspectRatio, Qt.FastTransformation
+            )
+        )
+        self.coords.setText(
+            f"X {cx}   Y {cy}   ·   GV {float(w.raw[cy,cx]):g}   ·   автоокно"
+        )
+
+    def focus(self):
+        if self.idx < 0:
+            return
+        x, y, a, b = self.items[self.idx][1]
+        v = self.v
+        v.center_x = (x + a) / 2
+        v.center_y = (y + b) / 2
+        v.set_zoom(min(3.0, min(v.width(), v.height()) / (max(a - x, b - y) + 120)))
+
+    def step(self, delta):
+        self.select(self.idx + delta)
+        self.ensure_visible()
+
+    def ensure_visible(self):
+        if self.idx < 0:
+            return
+        t = QTransform()
+        self.v.apply_transform(t)
+        if (
+            not self.v.rect()
+            .adjusted(20, 20, -20, -20)
+            .contains(self.geometry(t, self.items[self.idx][1]).center().toPoint())
+        ):
+            self.focus()
+
+    def pending(self):
+        for d in range(1, len(self.items) + 1):
+            i = (self.idx + d) % len(self.items)
+            if self.status(self.items[i][0]) == "pending":
+                self.select(i)
+                self.ensure_visible()
+                break
+
+    def decide(self, status):
+        w = self.w
+        if (
+            not self.active
+            or self.idx < 0
+            or self.token != (w.frame_token, w.hint_key)
+            or w.raw is None
+            or w.space_held
+        ):
+            return
+        try:
+            dv.verify_source(w.path, w.stamp)
+        except Exception as e:
+            w.error(e)
+            return
+        key, box = self.items[self.idx]
+        fr = w.current_record()
+        manual = key.startswith("manual:")
+        if manual and (status == "negative" or (status == "positive" and not self.klass.currentData())):
+            return
+        prev = fr.get(KEY, {})
+        rows = prev.copy()
+        if status == "pending":
+            rows.pop(key, None)
+        else:
+            rows[key] = dict(
+                mode="manual" if manual else FIELDS[self.v.mark_kind],
+                bbox=box,
+                status=status,
+                class_code=self.klass.currentData() if status == "positive" else None,
+                updated=datetime.now(timezone.utc).isoformat(),
+                version=VERSION,
+            )
+        fr[KEY] = rows
+        if not w.save_record():
+            fr[KEY] = prev
+            w.mark_dirty()
+        self.sync_keep(key)
+
+    def sync_keep(self, key):
+        self.sync()
+        for i, (k, _) in enumerate(self.items):
+            if k == key:
+                self.select(i)
+                break
+
+    def geometry(self, t, box):
+        x, y, a, b = box
+        return t.mapRect(QRectF(x, y, a - x, b - y))
+
+    def paint(self, p, t):
+        if self.v.weld_hidden:
+            return
+        p.save()
+        p.setRenderHint(p.RenderHint.Antialiasing)
+        for i, (k, box) in enumerate(self.items):
+            r = self.geometry(t, box)
+            pt = r.center()
+            s = self.status(k)
+            color = PALETTE[s]
+            radius = max(7.0, max(r.width(), r.height()) * 0.5 + 3)
+            for ink, width in [("#101721", 3.6), (color, 1.8)]:
+                p.setPen(QPen(QColor(ink), width))
+                if self.v.mark_kind == 1 and not k.startswith("manual:"):
+                    p.drawEllipse(pt, radius, radius)
+                else:
+                    p.drawRoundedRect(r.adjusted(-3, -3, 3, 3), 3, 3)
+            if s != "pending":
+                p.setPen(QPen(QColor(color), 2))
+                if s == "positive":
+                    p.drawLine(pt + QPointF(-4, 0), pt + QPointF(-1, 3))
+                    p.drawLine(pt + QPointF(-1, 3), pt + QPointF(5, -4))
+                else:
+                    for sign in (-1, 1):
+                        p.drawLine(
+                            pt + QPointF(-3, 3 * sign), pt + QPointF(3, -3 * sign)
+                        )
+            if i == self.idx:
+                p.setPen(QPen(QColor("#ffffff"), 1.4))
+                p.drawRoundedRect(r.adjusted(-8, -8, 8, 8), 5, 5)
+                if self.v.zoom < 1.4:
+                    continue
+                rect = QRectF(pt.x() - 17, r.top() - 35, 34, 21)
+                p.fillRect(rect, QColor("#ecf3fa"))
+                p.setPen(QColor("#102032"))
+                p.drawText(rect, Qt.AlignCenter, f"{i+1:02d}")
+        p.restore()
+
+    def click(self, event):
+        v = self.v
+        if (
+            not self.active
+            or v.tool != "pan"
+            or v.weld_hidden
+            or v.picking
+            or v.editing
+            or event.button() not in (Qt.LeftButton, Qt.RightButton)
+        ):
+            return False
+        t = QTransform()
+        v.apply_transform(t)
+        pt = event.position()
+        hits = []
+        for i, (_, box) in enumerate(self.items):
+            r = self.geometry(t, box)
+            dist = (pt - r.center()).manhattanLength()
+            if r.adjusted(-7, -7, 7, 7).contains(pt) or dist < 13:
+                hits.append((dist, i))
+        if not hits:
+            return False
+        if min(hits)[1] != self.idx:
+            self.select(min(hits)[1])
+        v.setFocus()
+        event.accept()
+        if event.button() == Qt.RightButton:
+            token = self.token
+            item = self.items[self.idx]
+            menu = QMenu(v)
+            actions = {
+                menu.addAction(title): s
+                for title, s in ([("Обновить класс", "positive"), ("Удалить рамку", "pending")] if item[0].startswith("manual:") else [
+                    ("✓   Подтвердить", "positive"),
+                    ("×   Отклонить подсказку", "negative"),
+                    ("Снять решение", "pending"),
+                ])
+            }
+            choice = menu.exec(event.globalPosition().toPoint())
+            menu.deleteLater()
+            if (
+                choice in actions
+                and self.token == token
+                and self.idx >= 0
+                and self.items[self.idx] == item
+            ):
+                self.decide(actions[choice])
+        return True
+
+    def export(self):
+        w = self.w
+        if not w.record or not w.save_record():
+            return
+        frames, rows = manifest(w)
+        if not rows and not any("manual_gap" in f for f in frames):
+            w.info_message("В файле нет проверенных меток.")
+            return
+        dest, _ = QFileDialog.getSaveFileName(
+            w,
+            "Новый файл разметки",
+            str(Path.home() / (w.path.stem + "_reviews.json")),
+            "JSON (*.json)",
+        )
+        if not dest:
+            return
+        w.submit(
+            export_file,
+            (dest, w.path, w.stamp, frames, rows),
+            lambda n: w.info_message(
+                f"Решений: {n}. Замеров H: {sum(1 for f in frames if 'manual_gap' in f)}. Снимки в JSON не входят."
+            ),
+            w.error,
+            background=True,
+        )
+
+
+class GVCanvas(WeldTools.Editable, cards.LineCanvas):
+    regions = None
+    marker = None
+    picking = None
+    cancelled = Signal()
+    snr_rect = None
+    placed = Signal(int, int)
+    weld_tracks = None
+    weld_width = 1.0
+    weld_hidden = False
+
+    def draw_weld(self, p, t):
+        if not self.weld_tracks or self.weld_hidden:
+            return
+        vertical, tracks = self.weld_tracks
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setClipRect(t.mapRect(QRectF(0, 0, self.image.width(), self.image.height())))
+        for (u, v, r), ink in zip(tracks, ("#55f1d0", "#ffc565")):
+            path = QPainterPath()
+            for sign in (-1, 1):
+                indices = range(len(u)) if sign == -1 else reversed(range(len(u)))
+                for i in indices:
+                    x, y = float(u[i]), float(v[i] + sign * r[i] * self.weld_width)
+                    pt = t.map(QPointF(y, x) if vertical else QPointF(x, y))
+                    if sign == -1 and i == 0:
+                        path.moveTo(pt)
+                    else:
+                        path.lineTo(pt)
+            path.closeSubpath()
+            for color, size in (("#13232d", 3.1), (ink, 1.55)):
+                p.setPen(QPen(QColor(color), size))
+                p.drawPath(path)
+        p.restore()
+
+    def mousePressEvent(self, event):
+        if getattr(self, "review", None) and self.review.click(event):
+            return
+        if self.grab_band(event):
+            return
+        if self.picking and event.button() == Qt.MouseButton.RightButton:
+            self.cancelled.emit()
+            event.accept()
+            return
+        if self.picking == "SNR" and event.button() == Qt.MouseButton.LeftButton:
+            pt = self.map_raw(event.position())
+            if self.inside(pt):
+                self.placed.emit(int(pt.x()), int(pt.y()))
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self.image is None or not self.lines or not self.show_measurements:
+        if self.image is None or not (
+            self.weld_tracks
+            or (getattr(self, "review", None) and self.review.active)
+            or self.regions
+            or self.marker
+            or self.snr_rect
+        ):
             return
         p = QPainter(self)
         try:
-            self.apply_transform(p)
-            transform = p.worldTransform()
-            p.resetTransform()
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            for i, (x, y, a, b) in enumerate(self.lines, 1):
-                start = transform.map(QPointF(x, y))
-                end = transform.map(QPointF(a, b))
-                center = (start + end) * 0.5
-                distance = math.hypot(a - x, b - y)
-                unit = (
-                    f"{distance*self.measurement_scale:.3f} мм"
-                    if self.measurement_scale > 0
-                    else f"{distance:.2f} px"
+            t = QTransform()
+            self.apply_transform(t)
+            self.draw_weld(p, t)
+            if getattr(self, "review", None) and self.review.active:
+                self.review.paint(p, t)
+            else:
+                self.extras(p, t)
+            for name, color in zip(("A", "B"), COLORS):
+                rect = (self.regions or {}).get(name)
+                if not rect:
+                    continue
+                x, y, a, b = rect
+                box = t.mapRect(QRectF(x, y, a - x, b - y))
+                p.setPen(QPen(QColor(color), 1.6))
+                p.drawRect(box)
+                positions = [
+                    QRectF(box.left(), box.top() - 21, 20, 20),
+                    QRectF(box.right() + 1, box.bottom() + 1, 20, 20),
+                    QRectF(box.left() - 21, box.bottom() + 1, 20, 20),
+                    QRectF(box.right() + 1, box.top() - 21, 20, 20),
+                ]
+                tag = next(
+                    (
+                        r
+                        for r in positions
+                        if QRectF(self.rect()).contains(r)
+                        and self.hit_line(r.center()) is None
+                    ),
+                    positions[0],
                 )
-                text = f"{i}: {unit}".replace(".", ",")
-                w = p.fontMetrics().horizontalAdvance(text) + 16
-                h = p.fontMetrics().height() + 8
-                rect = QRectF(center.x() - w / 2, center.y() - h - 5, w, h)
-                if rect.top() < 0:
-                    rect.moveTop(center.y() + 5)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor("#45f4e4"))
-                for point in (start, end):
-                    p.drawEllipse(point, 3.0, 3.0)
-                p.setBrush(QColor(5, 16, 22, 225))
-                p.drawRoundedRect(rect, 5, 5)
-                p.setPen(QColor("#65fff0"))
-                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+                p.fillRect(tag, QColor(color))
+                p.setPen(QColor("#09131a"))
+                p.drawText(tag, CENTER, name)
+            if self.snr_rect:
+                x, y, width, height, value = self.snr_rect
+                box = t.mapRect(QRectF(x, y, width, height))
+                p.setPen(QPen(QColor("#ffbc57"), 1.5))
+                p.drawRect(box)
+                label = "SNR GV  " + number(value)
+                size = p.fontMetrics().horizontalAdvance(label) + 16
+                tag = QRectF(
+                    max(0, min(self.width() - size, box.left())),
+                    box.bottom() + 5,
+                    size,
+                    24,
+                )
+                if tag.bottom() > self.height():
+                    tag.moveBottom(box.top() - 5)
+                p.fillRect(tag, QColor(11, 17, 25, 230))
+                p.drawText(tag, CENTER, label)
+            if self.marker:
+                x, y = self.marker
+                pt = t.map(QPointF(x + 0.5, y + 0.5))
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                for col, width in (("#10151b", 4), ("#ffe082", 2)):
+                    p.setPen(QPen(QColor(col), width))
+                    p.drawEllipse(pt, 6.0, 6.0)
         finally:
             p.end()
 
 
-engine.ImageCanvas = MeasurementCanvas
+dv.ImageCanvas = GVCanvas
 
 
-def ask(parent, text):
-    box = QMessageBox(parent)
-    box.setWindowTitle(APP_NAME)
-    box.setTextFormat(Qt.TextFormat.PlainText)
-    box.setText(text)
-    box.setStandardButtons(
-        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-    )
-    box.setDefaultButton(QMessageBox.StandardButton.No)
-    return box.exec() == QMessageBox.StandardButton.Yes
-
-
-def stats(db):
-    r = db.execute(
-        """SELECT count(*),sum(result_key='ГОДЕН'),sum(result_key='РЕМОНТ'),sum(dno),sum(rejected_marks>0),
- (SELECT count(*) FROM files),(SELECT count(*) FROM links) FROM journal"""
-    ).fetchone()
-    return "    ·    ".join(
-        f"{name}: {n or 0}"
-        for name, n in zip(
-            ("Журнал", "Годен", "Ремонт", "ДНО", "Со знаком >", "DCM", "Связано"), r
-        )
-    )
-
-
-class ArchiveDialog(QDialog):
-    def __init__(self, parent, db_path):
-        super().__init__(parent)
-        self.db_path = db_path
-        initialize_database(db_path)
-        self.db = database_connect(db_path)
-        self.executor = ThreadPoolExecutor(max_workers=1)
-        self.cancel = threading.Event()
-        self.messages = queue.Queue()
-        self.future = self.requested_open = None
-        self.page = 0
-        self.rows = []
-        self.setWindowTitle("RedUsersLab — Архив радиографического контроля")
-        self.resize(1340, 800)
-        layout = QVBoxLayout(self)
-
-        def bar():
-            b = QHBoxLayout()
-            layout.addLayout(b)
-            return b
-
-        def button(b, text, fn):
-            widget = QPushButton(text)
-            widget.clicked.connect(lambda: self.guard(fn))
-            b.addWidget(widget)
-            return widget
-
-        title = QLabel("АРХИВ РАДИОГРАФИЧЕСКОГО КОНТРОЛЯ")
-        title.setStyleSheet("font-size:18px;font-weight:bold;padding:6px")
-        layout.addWidget(title)
-        b = bar()
-        self.scan = button(b, "Сканировать DCM", self.choose_archive)
-        self.excel = button(b, "Импорт XLSX", self.choose_excel)
-        self.rematch = button(
-            b, "Сверить связи", lambda: self.start(refresh_matches, self.db_path)
-        )
-        self.export = button(b, "Экспорт XLSX", self.export_excel)
-        self.stop = button(b, "Остановить", self.cancel.set)
-        self.stats_label = QLabel()
-        self.stats_label.setStyleSheet(
-            "background:#233142;padding:10px;font-weight:bold"
-        )
-        self.sources = QLabel()
-        for widget in [self.stats_label, self.sources]:
-            widget.setTextFormat(Qt.TextFormat.PlainText)
-            widget.setWordWrap(True)
-            layout.addWidget(widget)
-        b = bar()
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Заключение, линия, стык, клеймо, дефект…")
-        b.addWidget(self.search, 1)
-        self.mode = QComboBox()
-        self.mode.addItems(["Журнал Excel", "Все DCM", "DCM без связи"])
-        self.result_filter = QComboBox()
-        self.result_filter.addItems(
-            [
-                "Все результаты",
-                "Годен",
-                "Ремонт",
-                "ДНО",
-                "Есть знак >",
-                "Есть знак <",
-                "Со связью",
-                "Без связи",
-                "Есть кандидат по номеру",
-                "Повтор номера в журнале",
-                "Без результата",
-                "Пустой столбец U",
-                "Автосвязи",
-                "Связаны вручную",
-                "Требуют сверки",
-            ]
-        )
-        self.search_timer = QTimer(self)
-        self.search_timer.setSingleShot(True)
-        self.search_timer.timeout.connect(self.reset_page)
-        self.search.textChanged.connect(lambda: self.search_timer.start(250))
-        for combo in [self.mode, self.result_filter]:
-            b.addWidget(combo)
-            combo.currentIndexChanged.connect(self.reset_page)
-        button(b, "Сброс", self.reset)
-        self.table = QTableWidget()
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().hide()
-        self.table.setAlternatingRowColors(True)
-        self.table.setStyleSheet(
-            "QTableWidget{background:#10151b;alternate-background-color:#171e27;gridline-color:#2e3846;selection-background-color:#722626} QHeaderView::section{background:#293442;padding:6px}"
-        )
-        self.table.currentCellChanged.connect(self.show_details)
-        self.table.cellDoubleClicked.connect(lambda: self.guard(self.open_selected))
-        layout.addWidget(self.table, 1)
-        b = bar()
-        self.prev = button(b, "◀ Назад", lambda: self.step(-1))
-        self.page_label = QLabel()
-        b.addWidget(self.page_label)
-        self.next = button(b, "Вперёд ▶", lambda: self.step(1))
-        b.addStretch()
-        self.details = QPlainTextEdit()
-        self.details.setReadOnly(True)
-        self.details.setMaximumHeight(115)
-        layout.addWidget(self.details)
-        b = bar()
-        self.open_btn = button(b, "Открыть DCM", self.open_selected)
-        self.actions = [
-            button(b, "Подтвердить соответствие", lambda: self.link(False)),
-            button(b, "Связать вручную", lambda: self.link(True)),
-            button(b, "Удалить связь", self.unlink),
-            button(
-                b,
-                "Копировать U",
-                lambda: QApplication.clipboard().setText(self.selected()["defects"]),
-            ),
-        ]
-        self.progress = QProgressBar()
-        layout.addWidget(self.progress)
-        self.status = QLabel(
-            "Автосвязь по номеру. Маркировку стыка на снимке программа не читает."
-        )
-        layout.addWidget(self.status)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.poll)
-        self.timer.start(120)
-        self.refresh_all()
-        if (
-            not read_setting(self.db, "auto_match_v1")
-            and read_setting(self.db, "excel_path")
-            and read_setting(self.db, "archive_folder")
-        ):
-            self.start(refresh_matches, self.db_path)
-
-    def guard(self, fn):
-        try:
-            fn()
-        except Exception as exc:
-            QMessageBox.critical(self, APP_NAME, str(exc))
-
-    def choose_archive(self):
-        roots = choose_roots(
-            self, archive_roots(self.db), "Архив РК · Папки DCM", "Сканировать", True
-        )
-        if roots:
-            self.start(scan_archive, self.db_path, roots)
-
-    def choose_excel(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Журнал", read_setting(self.db, "excel_path"), "Excel (*.xlsx)"
-        )
-        if not path:
-            return
-        names = workbook_sheets(path)
-        if not names:
-            raise ValueError("Нет листов")
-        sheet, ok = (
-            (names[0], True)
-            if len(names) == 1
-            else QInputDialog.getItem(
-                self,
-                APP_NAME,
-                "Лист",
-                names,
-                next((i for i, n in enumerate(names) if normalize_text(n) == "РК"), 0),
-                False,
-            )
-        )
-        if ok and ask(
-            self,
-            f"Заменить журнал данными листа «{sheet}»?\nF — линия, J — стык, R — результат, S — заключение, U — дефекты.\nОднозначные пары будут связаны автоматически. Ручные связи изменённых строк могут быть сброшены.",
-        ):
-            self.start(import_excel, self.db_path, path, sheet)
-
-    def start(self, fn, *args):
-        if self.future:
-            return
-        self.cancel.clear()
-        self.status.setText("Выполняется операция…")
-        self.progress.setRange(0, 0)
-        self.future = self.executor.submit(
-            fn, *args, lambda *msg: self.messages.put(msg), self.cancel
-        )
-        self.controls()
-
-    def controls(self):
-        free = self.future is None
-        journal = self.mode.currentIndex() == 0
-        self.progress.setVisible(not free)
-        self.stop.setEnabled(not free)
-        self.rematch.setEnabled(free)
-        self.scan.setEnabled(free)
-        self.excel.setEnabled(free)
-        self.result_filter.setEnabled(journal)
-        self.open_btn.setEnabled(free and bool(self.rows))
-        for w in self.actions + [self.export]:
-            w.setEnabled(free and journal and bool(self.rows))
-
-    def poll(self):
-        while not self.messages.empty():
-            n, total, msg = self.messages.get_nowait()
-            self.progress.setRange(0, total)
-            self.progress.setValue(n)
-            self.status.setText(msg)
-        if self.future is None or not self.future.done():
-            return
-        task, self.future = self.future, None
-        try:
-            self.status.setText(task.result())
-            self.page = 0
-            self.refresh_all()
-        except OperationCancelled:
-            self.status.setText("Операция отменена. Данные сохранены.")
-        except Exception as exc:
-            self.status.setText("Ошибка операции")
-            QMessageBox.critical(self, APP_NAME, str(exc))
-        finally:
-            self.controls()
-
-    def reset(self):
-        self.search.clear()
-        self.result_filter.setCurrentIndex(0)
-        self.mode.setCurrentIndex(0)
-        self.reset_page()
-
-    def reset_page(self):
-        self.page = 0
-        self.refresh_table()
-
-    def step(self, delta):
-        self.page += delta
-        self.refresh_table()
-
-    def refresh_all(self):
-        self.stats_label.setText(stats(self.db))
-        roots = archive_roots(self.db)
-        self.sources.setToolTip("\n".join(map(str,roots)))
-        self.sources.setText(
-            "Архив: "
-            + (
-                f"Папок: {len(roots)} · включая подпапки"
-                if len(roots) > 1
-                else read_setting(self.db, "archive_folder", "—")
-            )
-            + "\nЖурнал: "
-            + read_setting(self.db, "excel_path", "—")
-            + "   "
-            + read_setting(self.db, "excel_sheet")
-        )
-        self.refresh_table()
-
-    def query_parts(self):
-        journal = self.mode.currentIndex() == 0
-        where = []
-        params = []
-        if journal:
-            source = " FROM journal j LEFT JOIN links l ON l.journal_id=j.id"
-            fields = """j.*,l.confirmed AS manual_stamp,(SELECT reason FROM match_notes WHERE journal_id=j.id) AS note,l.path AS linked_path,l.size AS linked_size,l.mtime AS linked_mtime,
-   (SELECT count(*) FROM files f WHERE j.report_key<>'' AND f.report_key=j.report_key) AS candidate_count,
-   (SELECT count(*) FROM journal j2 WHERE j.report_key<>'' AND j2.report_key=j.report_key) AS journal_count"""
-            filt = [
-                "",
-                "j.result_key='ГОДЕН'",
-                "j.result_key='РЕМОНТ'",
-                "j.dno=1",
-                "j.rejected_marks>0",
-                "j.accepted_marks>0",
-                "l.path IS NOT NULL",
-                "l.path IS NULL",
-                "j.report_key<>'' AND EXISTS(SELECT 1 FROM files f WHERE f.report_key=j.report_key)",
-                "j.report_key IN (SELECT report_key FROM journal WHERE report_key<>'' GROUP BY report_key HAVING COUNT(*)>1)",
-                "j.result_key=''",
-                "j.defects=''",
-                "l.path IS NOT NULL AND l.confirmed IS NULL",
-                "l.confirmed IS NOT NULL",
-                "l.path IS NULL AND j.report_key<>'' AND EXISTS (SELECT 1 FROM files f WHERE f.report_key=j.report_key)",
-            ][self.result_filter.currentIndex()]
-            if filt:
-                where.append(filt)
-            order = " ORDER BY j.row_number DESC"
-        else:
-            source = " FROM files j LEFT JOIN links l ON l.path=j.path"
-            fields = "j.*,l.journal_id,l.confirmed AS manual_stamp"
-            order = " ORDER BY j.name,j.path"
-            if self.mode.currentIndex() == 2:
-                where.append("l.path IS NULL")
-        term = normalize_text(self.search.text())
-        if term:
-            key = report_key(term)
-            if key:
-                where.append("(instr(j.search_text,?) OR j.report_key=?)")
-                params.extend([term, key])
-            else:
-                for word in term.split():
-                    where.append("instr(j.search_text,?)")
-                    params.append(word)
-        if where:
-            source += " WHERE " + " AND ".join(where)
-        return fields, source, order, params
-
-    def refresh_table(self):
-        fields, source, order, params = self.query_parts()
-        total = self.db.execute("SELECT COUNT(*)" + source, params).fetchone()[0]
-        last = max(0, (total - 1) // PAGE_SIZE)
-        self.page = max(0, min(self.page, last))
-        self.rows = self.db.execute(
-            "SELECT " + fields + source + order + " LIMIT ? OFFSET ?",
-            params + [PAGE_SIZE, self.page * PAGE_SIZE],
-        ).fetchall()
-        journal = self.mode.currentIndex() == 0
-        headers = (
-            "Строка|Заключение|Дата|Линия|Стык|Размер|Клеймо|Категория|Результат|DCM|Дефекты"
-            if journal
-            else "Имя DCM|МиБ|Связь|Путь"
-        ).split("|")
-        table = self.table
-        table.blockSignals(True)
-        table.setUpdatesEnabled(False)
-        try:
-            table.clear()
-            table.setColumnCount(len(headers))
-            table.setHorizontalHeaderLabels(headers)
-            table.setRowCount(len(self.rows))
-            for i, r in enumerate(self.rows):
-                if journal:
-                    status = (
-                        ("Вручную" if r["manual_stamp"] else "Авто")
-                        if r["linked_path"]
-                        else ["Нет", "Кандидат", "Несколько"][
-                            min(r["candidate_count"], 2)
-                        ]
-                    )
-                    if r["journal_count"] > 1 and not r["linked_path"]:
-                        status = "Повтор №"
-                    if r["note"] and not r["linked_path"]:
-                        status = (
-                            "Снята" if r["note"] == "Связь снята вручную" else "Сверить"
-                        )
-                    values = [
-                        r[k]
-                        for k in "row_number report control_date line joint dimension welder category result".split()
-                    ] + [status, r["defects"]]
-                else:
-                    values = [
-                        r["name"],
-                        f'{r["size"]/1048576:.2f}',
-                        (
-                            ("Вручную" if r["manual_stamp"] else "Авто")
-                            if r["journal_id"]
-                            else "Нет"
-                        ),
-                        r["path"],
-                    ]
-                for col, val in enumerate(values):
-                    item = QTableWidgetItem(str(val))
-                    if journal:
-                        if (col == 8 and r["result_key"] == "РЕМОНТ") or (
-                            col == 10 and r["rejected_marks"]
-                        ):
-                            item.setForeground(QColor("#ff7878"))
-                        if (col == 8 and r["result_key"] == "ГОДЕН") or (
-                            col == 9 and r["linked_path"]
-                        ):
-                            item.setForeground(QColor("#4ade80"))
-                        if col == 9 and not r["linked_path"] and r["candidate_count"]:
-                            item.setForeground(QColor("#fbbf24"))
-                    table.setItem(i, col, item)
-            for i, w in enumerate(
-                [70, 155, 100, 145, 75, 105, 85, 90, 100, 125, 310]
-                if journal
-                else [250, 100, 160, 650]
-            ):
-                table.setColumnWidth(i, w)
-            table.horizontalHeader().setStretchLastSection(True)
-            if self.rows:
-                table.setCurrentCell(0, 0)
-        finally:
-            table.blockSignals(False)
-            table.setUpdatesEnabled(True)
-        self.prev.setEnabled(self.page > 0)
-        self.next.setEnabled(self.page < last)
-        self.page_label.setText(
-            f"Страница {self.page+1} / {last+1}    Найдено: {total}"
-        )
-        self.controls()
-        self.show_details()
-
-    def selected(self):
-        i = self.table.currentRow()
-        return self.rows[i] if 0 <= i < len(self.rows) else None
-
-    def show_details(self, *args):
-        r = self.selected()
-        if not r:
-            self.details.clear()
-        elif self.mode.currentIndex():
-            self.details.setPlainText(
-                r["path"] + "\nПиксельные данные проверяются при открытии."
-            )
-        else:
-            self.details.setPlainText(
-                f"""Заключение {r['report']}     Линия {r['line']}     Стык {r['joint']}     Чертёж {r['drawing']}     Материал {r['material']}    Количество (V): {r['exposures'] or '—'}    Строк с этим №: {r['journal_count']}
-U: {r['defects']}
-Интервалов: {r['intervals']}     Знаков <: {r['accepted_marks']}     Знаков >: {r['rejected_marks']}
-DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
-            )
-
-    def candidate(self, r, manual=False):
-        if manual:
-            path, _ = QFileDialog.getOpenFileName(
-                self,
-                "Выберите DCM",
-                read_setting(self.db, "archive_folder"),
-                "DCM (*.dcm *.dcM *.dCm *.dCM *.Dcm *.DcM *.DCm *.DCM)",
-            )
-            if not path:
-                return
-            rows = self.db.execute(
-                "SELECT * FROM files WHERE path=?", (normalized_path(path),)
-            ).fetchall()
-        else:
-            rows = self.db.execute(
-                "SELECT * FROM files WHERE report_key=? AND report_key<>'' ORDER BY name",
-                (r["report_key"],),
-            ).fetchall()
-        if not rows:
-            raise ValueError(
-                "Нет совпадения в индексе. Проверьте папку или выберите файл вручную."
-            )
-        if len(rows) == 1:
-            return rows[0]
-        choices = {x["path"]: x for x in rows}
-        path, ok = QInputDialog.getItem(
-            self, APP_NAME, "Несколько кандидатов", list(choices), 0, False
-        )
-        if ok:
-            return choices[path]
-
-    def link(self, manual):
-        r = self.selected()
-        if r["journal_count"] > 1:
-            same = self.db.execute(
-                "SELECT row_number,line,joint FROM journal WHERE report_key=? ORDER BY row_number",
-                (r["report_key"],),
-            )
-            items = "\n".join(
-                f"Строка {n} · {line} · {joint}" for n, line, joint in same
-            )
-            if not ask(
-                self,
-                f"Повтор номера {r['report']} в журнале.\n{items}\nСверьте маркировку. Продолжить со строкой {r['row_number']}?",
-            ):
-                return
-        f = self.candidate(r, manual)
-        if not f:
-            return
-        if not ask(
-            self,
-            f"""Заключение {r['report']} от {r['control_date']}
-Линия {r['line']}   Стык {r['joint']}
-Файл {f['path']}
-Сверьте номер, линию и стык с маркировкой на снимке.
-Прежняя связь: {r['linked_path'] or 'нет'}
-Вы проверили снимок и подтверждаете соответствие?""",
-        ):
-            return
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            engine.verify_source(f["path"], (f["size"], f["mtime"]))
-            if not self.db.execute(
-                "SELECT 1 FROM files,journal WHERE files.path=? AND size=? AND mtime=? AND journal.id=?",
-                (f["path"], f["size"], f["mtime"], r["id"]),
-            ).fetchone():
-                raise ValueError("Индекс изменился. Обновите список.")
-            if self.db.execute(
-                "SELECT 1 FROM links WHERE path=? AND journal_id<>?",
-                (f["path"], r["id"]),
-            ).fetchone():
-                raise ValueError("Файл уже связан с другой строкой.")
-            self.db.execute(
-                "DELETE FROM auto_block WHERE report_key=?", (r["report_key"],)
-            )
-            self.db.execute("DELETE FROM match_notes WHERE journal_id=?", (r["id"],))
-            self.db.execute("DELETE FROM links WHERE journal_id=?", (r["id"],))
-            self.db.execute(
-                "INSERT INTO links VALUES(?,?,?,?,?)",
-                (r["id"], f["path"], f["size"], f["mtime"], time_now()),
-            )
-        self.refresh_all()
-
-    def unlink(self):
-        r = self.selected()
-        if r["linked_path"] and ask(
-            self,
-            "Удалить связь с "
-            + r["linked_path"]
-            + "? Автосвязь для этого номера отключится до ручной привязки.",
-        ):
-            with self.db:
-                self.db.execute("BEGIN IMMEDIATE")
-                self.db.execute(
-                    "DELETE FROM links WHERE journal_id=? AND path=?",
-                    (r["id"], r["linked_path"]),
-                )
-                if (
-                    self.db.execute("SELECT changes()").fetchone()[0]
-                    and r["report_key"]
-                ):
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO auto_block VALUES(?)", (r["report_key"],)
-                    )
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO match_notes VALUES(?,?)",
-                        (r["id"], "Связь снята вручную"),
-                    )
-            self.refresh_all()
-
-    def open_selected(self):
-        if self.future:
-            return
-        r = self.selected()
-        if not r:
-            return
-        if self.mode.currentIndex():
-            path, stamp = r["path"], (r["size"], r["mtime"])
-        elif r["linked_path"]:
-            path, stamp = r["linked_path"], (r["linked_size"], r["linked_mtime"])
-        else:
-            f = self.candidate(r)
-            if not f or not ask(
-                self, "Открыть для проверки без подтверждения связи?\n" + f["path"]
-            ):
-                return
-            path, stamp = f["path"], (f["size"], f["mtime"])
-        engine.verify_source(path, stamp)
-        self.requested_open = path
-        self.accept()
-
-    def export_excel(self):
-        target, _ = QFileDialog.getSaveFileName(
-            self,
-            "Все найденные строки в новый XLSX",
-            str(Path.home() / datetime.now().strftime("Archive_%Y%m%d_%H%M%S.xlsx")),
-            "Excel (*.xlsx)",
-        )
-        if not target:
-            return
-        fields, source, order, params = self.query_parts()
-
-        def worker(progress, cancel):
-            with closing(database_connect(self.db_path)) as db:
-
-                def records():
-                    for n, r in enumerate(
-                        db.execute("SELECT " + fields + source + order, params), 1
-                    ):
-                        if n % 200 == 0:
-                            progress(n, 0, f"Экспорт: {n}")
-                        if r["linked_path"]:
-                            engine.verify_source(
-                                r["linked_path"], (r["linked_size"], r["linked_mtime"])
-                            )
-                        yield r
-
-                count = write_excel_export(records(), target, cancel)
-                return f"Экспортировано {count} строк в {target}"
-
-        self.start(worker)
-
-    def reject(self):
-        if self.future:
-            self.status.setText("Дождитесь завершения или нажмите «Остановить».")
-        else:
-            super().reject()
-
-    def closeEvent(self, event):
-        if self.future:
-            event.ignore()
-        else:
-            super().closeEvent(event)
-
-    def shutdown(self):
-        self.timer.stop()
-        self.search_timer.stop()
-        self.cancel.set()
-        self.executor.shutdown(wait=False, cancel_futures=True)
-        self.db.close()
-
-
-class RedUsersLab151(engine.RedUsersLab):
-    def open_files(self):
-        paths, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Открыть DCM",
-            "",
-            "DCM (*.dcm *.dcM *.dCm *.dCM *.Dcm *.DcM *.DCm *.DCM)",
-        )
-        if paths:
-            self.add_files(paths, True)
-
-    def add_files(self, paths, select=False):
-        return super().add_files(
-            (p for p in paths if str(p).lower().endswith(".dcm")), select
-        )
-
-    def append_batch(self, paths, select, valid):
-        # Paths from discover_dcm are already absolute and never cross symlinks.
-        iterator = iter(paths)
-
-        def chunk():
-            nonlocal select
-            if not valid() or not self.poll_timer.isActive():
-                return
-            first = None
-            self.files.setUpdatesEnabled(False)
-            try:
-                for _ in range(150):
-                    path = next(iterator, None)
-                    if path is None:
-                        break
-                    key = os.path.normcase(path)
-                    item = self.known_files.get(key)
-                    if item is None:
-                        item = QListWidgetItem(os.path.basename(path))
-                        item.setData(Qt.ItemDataRole.UserRole, path)
-                        item.setToolTip(path)
-                        self.files.addItem(item)
-                        self.known_files[key] = item
-                    if first is None:
-                        first = item
-            finally:
-                self.files.setUpdatesEnabled(True)
-            if first is not None and (select or self.files.currentRow() < 0):
-                select = False
-                self.files.setCurrentItem(first)
-            if path is not None:
-                QTimer.singleShot(10, self, chunk)
-
-        chunk()
-
-    def open_folder(self):
-        roots = choose_roots(
-            self, getattr(self, "viewer_roots", []), "Открыть папки DCM", "Открыть"
-        )
-        if not roots:
-            return
-        self.viewer_roots = roots
-        if hasattr(self, "folder_cancel"):
-            self.folder_cancel.set()
-        stop = self.folder_cancel = threading.Event()
-        self.statusBar().showMessage("Поиск DCM во вложенных папках…")
-
-        def found(result):
-            if stop.is_set():
-                return
-            _, paths, skipped = result
-            self.statusBar().showMessage(
-                f"Найдено DCM: {len(paths)}. Пропущено: {skipped}."
-            )
-            self.append_batch(
-                sorted(paths, key=str.casefold), True, lambda: not stop.is_set()
-            )
-
-        self.submit(
-            discover_dcm,
-            (roots, None, stop, False),
-            found,
-            lambda msg: None if stop.is_set() else self.error(msg),
-            background=True,
-        )
-
-    def start_watch(self):
-        roots = choose_roots(
-            self, getattr(self, "last_watch", []), "Автоимпорт DCM", "Запустить"
-        )
-        if not roots:
-            return
-        self.stop_watch()
-        self.last_watch = roots
-        self.watch_dir = tuple(roots)
-        self.watch_stop = threading.Event()
-        self.watch_states.clear()
-        self.watch_imported.clear()
-        self.watch_busy = False
-        self.watch_status.setText(f"Автоимпорт DCM · папок {len(roots)}")
-        self.watch_status.setToolTip("\n".join(map(str,roots)))
-        self.watch_status.setStyleSheet("color:#4ade80")
-        self.check_folder()
-
-    def stop_watch(self):
-        if hasattr(self, "watch_stop"):
-            self.watch_stop.set()
-        self.watch_timer.stop()
-        super().stop_watch()
-
-    def check_folder(self):
-        if not self.watch_dir or self.watch_busy:
-            return
-        self.watch_timer.stop()
-        self.watch_busy = True
-        stop = self.watch_stop
-
-        def again(delay):
-            if not stop.is_set():
-                self.watch_busy = False
-                self.watch_timer.start(delay)
-
-        def found(result):
-            if stop.is_set():
-                return
-            _, paths, skipped = result
-            stable = {p: s for p, s in paths.items() if self.watch_states.get(p) == s}
-            added = [p for p, s in stable.items() if self.watch_imported.get(p) != s]
-            self.watch_states = paths
-            self.watch_imported = stable
-            if added:
-                self.append_batch(added, False, lambda: not stop.is_set())
-            if skipped:
-                self.statusBar().showMessage(f"Автоимпорт DCM · пропущено {skipped}")
-            again(3000 if len(stable) < len(paths) or len(paths) < 1000 else 30000)
-
-        def failed(message):
-            if not stop.is_set():
-                self.statusBar().showMessage("Автоимпорт DCM · " + message)
-                again(30000)
-
-        self.submit(
-            discover_dcm,
-            (self.watch_dir, None, stop, False),
-            found,
-            failed,
-            background=True,
-        )
-
-    def closeEvent(self, event):
-        super().closeEvent(event)
-        if event.isAccepted():
-            for name in ("watch_stop", "folder_cancel"):
-                if hasattr(self, name):
-                    getattr(self, name).set()
+class Graph(QWidget):
+    bounds = None
+    hover = Signal(int)
 
     def __init__(self):
         super().__init__()
-        self.archive_db = self.data_dir.parent / "Archive" / "RedUsersLab.sqlite3"
-        initialize_database(self.archive_db)
-        button = self.button("АРХИВ РК", self.open_archive)
-        button.setStyleSheet("background:#9f2525;color:white;font-weight:bold")
-        self.centralWidget().layout().itemAt(1).layout().insertWidget(0, button)
-        layout = self.scroll_tab("Архив")
-        for text, fn, key in [
-            ("Открыть архив РК", self.open_archive, "Ctrl+J"),
-            ("Получить данные из журнала", self.transfer_journal_card, "Ctrl+Shift+J"),
-            ("Показать связь с Excel", self.show_current_link, None),
-            ("Резервная копия базы", self.backup_archive, None),
-            ("Открыть каталог данных", self.open_data_directory, None),
-            ("Показать / скрыть размеры", self.toggle_measurement_labels, "Ctrl+M"),
+        self.setMinimumSize(310, 112)
+        self.setMouseTracking(True)
+        self.data = None
+        self.scale = 0
+        self.pos = -1
+        self.curve = None
+
+    def assign(self, data, scale):
+        self.data = data
+        self.scale = scale
+        self.pos = -1
+        self.curve = None
+        self.update()
+
+    def box(self):
+        return QRectF(75, 14, self.width() - 101, self.height() - 44)
+
+    def resizeEvent(self, event):
+        self.curve = None
+        super().resizeEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.data is None:
+            return
+        box = self.box()
+        t = (event.position().x() - box.left()) / box.width()
+        self.pos = round(max(0, min(1, t)) * (len(self.data[0]) - 1))
+        self.hover.emit(self.pos)
+        self.update()
+
+    def leaveEvent(self, event):
+        self.pos = -1
+        self.hover.emit(-1)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        try:
+            p.fillRect(self.rect(), QColor("#0b1119"))
+            p.setPen(QColor("#a3b5ca"))
+            if self.data is None:
+                p.drawText(
+                    self.rect(), CENTER, "Проведите линию на снимке двумя щелчками"
+                )
+                return
+            d, x, y, g = self.data
+            box = self.box()
+            lo, hi = self.bounds or (float(g.min()), float(g.max()))
+            if lo == hi:
+                lo -= 0.5
+                hi += 0.5
+            px = lambda i: box.left() + box.width() * i / (len(g) - 1)
+            py = lambda v: box.bottom() - box.height() * (v - lo) / (hi - lo)
+            for i in range(3):
+                value = lo + (hi - lo) * i / 2
+                yy = py(value)
+                p.setPen(QColor("#2b3848"))
+                p.drawLine(QPointF(box.left(), yy), QPointF(box.right(), yy))
+                p.setPen(QColor("#acc0d2"))
+                p.drawText(
+                    QRectF(0, yy - 10, 69, 20),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    f"{value:.6g}".replace(".", ","),
+                )
+            length = d[-1] * (self.scale or 1)
+            for i in range(5 if box.width() > 480 else 3):
+                t = i / (4 if box.width() > 480 else 2)
+                xx = box.left() + t * box.width()
+                left = min(xx - 46, self.width() - 94)
+                p.drawText(
+                    QRectF(left, box.bottom() + 3, 92, 23),
+                    CENTER,
+                    number(length * t) + (" мм" if self.scale else " px"),
+                )
+            if self.curve is None:
+                self.curve = QPainterPath(QPointF(px(0), py(g[0])))
+                # Preserve local extrema when many samples share one screen column.
+                stride = max(1, int(len(g) / box.width()))
+                for i in range(0, len(g), stride):
+                    group = g[i : i + stride]
+                    for j in sorted({i + int(group.argmin()), i + int(group.argmax())}):
+                        self.curve.lineTo(px(j), py(g[j]))
+                self.curve.lineTo(px(len(g) - 1), py(g[-1]))
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(QColor(COLORS[0]), 1.4))
+            p.drawPath(self.curve)
+            if self.pos >= 0:
+                xx = px(self.pos)
+                p.setPen(QPen(QColor("#ffcf76"), 1.3))
+                p.drawLine(QPointF(xx, box.top()), QPointF(xx, box.bottom()))
+                p.setBrush(QColor("#ffcf76"))
+                p.drawEllipse(QPointF(xx, py(g[self.pos])), 4.0, 4.0)
+        finally:
+            p.end()
+
+
+COMPACT_STYLE = """
+QWidget {background:#121820;color:#d4deea;font-family:"Segoe UI","DejaVu Sans";font-size:12px}
+QLabel {background:transparent}
+QLabel#caption {font-size:11px;color:#90a4bb;font-weight:600; padding:4px}
+QPushButton {background:#202a37;border:1px solid #2c3949;border-radius:6px;padding:5px 8px;min-height:18px}
+QPushButton::menu-indicator {subcontrol-position:right center;right:4px}
+QPushButton:has-menu {padding-right:17px}
+QPushButton:hover, QComboBox:hover {background:#2b3848;border:1px solid #53677d}
+QPushButton#primary {background:#bb3946;border:1px solid #d34b57;font-weight:600;color:white}
+QPushButton#primary:hover {background:#d74954}
+QPushButton:checked, QPushButton[active="true"] {background:#143e42;border:1px solid #297674;color:#80ebdb}
+QPushButton:disabled {background:#171f28;color:#6b8095;border-color:#26303c}
+QMenu {background:#1b2430;border:1px solid #39475a;padding:5px}
+QMenu::item {padding:8px 26px;border-radius:4px}
+QMenu::item:selected {background:#314354}
+QMenu::separator {height:1px;background:#374658;margin:4px}
+QComboBox, QSpinBox,QDoubleSpinBox,QLineEdit {background:#10151d;border:1px solid #334153;padding:5px;border-radius:5px}
+QComboBox#section {background:#243143;color:#f2f6fa;font-size:14px;font-weight:600;padding:8px}
+QComboBox QAbstractItemView {selection-background-color:#2b565e}
+QListWidget {background:#0d1219;border:1px solid #232e3b;border-radius:7px;padding:3px}
+QListWidget::item {padding:6px 4px;border-radius:4px}
+QListWidget::item:selected {background:#233e49;color:#e2fffa;border-left:3px solid #46c2b5}
+QListWidget::item:hover {background:#283849}
+QSlider::groove:horizontal {background:#344150;height:4px}
+QSlider::sub-page:horizontal {background:#4fb9b1}
+QSlider::handle:horizontal {background:#e5f1f3;border-radius:6px;width:12px;margin:-4px 0}
+QCheckBox::indicator:checked {background:#238a83;border:1px solid #72dfce}
+QSplitter::handle {background:#202a36}
+QTabWidget::pane {border:none}
+QStatusBar {background:#10151c;color:#8da2b8}
+"""
+
+
+class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(
+            "RedUsersLab 1.5.4.6 · VISION · Industrial Digital Radiography"
+        )
+        self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
+        self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.gv_dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.gv_dock)
+        panel = QWidget()
+        self.gv_dock.setWidget(panel)
+        root = QHBoxLayout(panel)
+        root.setContentsMargins(8, 3, 8, 4)
+        left = QVBoxLayout()
+        root.addLayout(left, 1)
+        row = QHBoxLayout()
+        left.addLayout(row)
+        self.selector = QComboBox()
+        self.selector.setMinimumWidth(114)
+        self.selector.currentIndexChanged.connect(self.refresh_profile)
+        self.new_line = self.button("Новая линия", lambda: self.tool("line"))
+        self.csv_button = self.button("CSV", self.save_profile_csv)
+        self.copy_button = self.button("Копировать", self.copy_samples)
+        self.copy_button.setToolTip("Копировать профиль в Excel через буфер обмена")
+        self.axis = QComboBox()
+        self.axis.addItems(["Y · профиль", "Y · весь кадр", "Y · от нуля"])
+        self.axis.currentIndexChanged.connect(self.refresh_profile)
+        self.band = QComboBox()
+        self.band.addItems([f"Полоса {n} px" for n in WIDTHS])
+        self.band.setToolTip(
+            "Среднее поперёк линии. За границей кадра отсчёты пропускаются."
+        )
+        self.band.currentIndexChanged.connect(self.refresh_profile)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        for obj in [
+            self.selector,
+            self.new_line,
+            self.csv_button,
+            self.copy_button,
+            self.axis,
+            self.band,
+            self.summary,
         ]:
-            layout.addWidget(self.button(text + ("  ·  " + key if key else ""), fn))
-            if key:
-                shortcut = QShortcut(QKeySequence(key), self)
-                shortcut.activated.connect(fn)
-                self.shortcuts.append(shortcut)
-        self.archive_summary = self.label()
-        layout.addWidget(self.archive_summary)
+            row.addWidget(obj)
+        row.setStretch(6, 1)
+        self.graph = Graph()
+        self.graph.setToolTip(
+            "Значения исходных пикселей вдоль линии, без интерполяции. Равномерный шаг ≤ 1 px, один пиксель может встретиться повторно."
+        )
+        left.addWidget(self.graph, 1)
+        self.readout = QLabel()
+        self.readout.setStyleSheet("color:#e3ba72")
+        left.addWidget(self.readout)
+        self.graph.hover.connect(self.inspect_sample)
+        self.side = QTabWidget()
+        self.side.setMinimumWidth(370)
+        self.side.setMaximumWidth(440)
+        root.addWidget(self.side)
+        contrast_page = QWidget()
+        self.side.addTab(contrast_page, "Контраст A / B")
+        layout = QVBoxLayout(contrast_page)
+        self.a_button = self.button("A · Объект", lambda: self.pick("A"))
+        self.b_button = self.button("B · Фон", lambda: self.pick("B"))
+        self.clear_button = self.button("Сброс A/B", self.clear_regions)
+        self.row(layout, self.a_button, self.b_button, self.clear_button)
+        self.stats_labels = {}
+        for name, color in zip(("A", "B"), COLORS):
+            label = QLabel()
+            label.setStyleSheet("color:" + color)
+            self.stats_labels[name] = label
+            layout.addWidget(label)
+        self.result = self.label()
+        self.result.setTextFormat(Qt.TextFormat.PlainText)
+        self.result.setStyleSheet("background:#202d39;padding:6px;font-weight:bold")
+        layout.addWidget(self.result)
         layout.addWidget(
             self.label(
-                "Совпадение номера требует проверки специалистом. Знаки < и > взяты из журнала. Автоматическая оценка не выполняется."
+                "Контраст = |ΔGV| / |среднее B| × 100 %. CNR = |ΔGV| / σ фона B. Используются все пиксели B. Без нормирования."
             )
         )
         layout.addStretch()
-        self.update_archive_summary()
+        filters = QWidget()
+        self.side.addTab(filters, "Изображение")
+        fl = QVBoxLayout(filters)
+        self.filter_mode = QComboBox()
+        self.filter_mode.addItems(FILTERS)
+        self.strength = QSlider(Qt.Orientation.Horizontal)
+        self.strength.setRange(0, 100)
+        self.strength.setValue(60)
+        self.amount = QLabel("40 %")
+        fl.addWidget(self.filter_mode)
+        self.row(fl, QLabel("Сила"), self.strength, self.amount)
+        self.reset_filter = self.button(
+            "Отключить усиление", lambda: self.filter_mode.setCurrentIndex(0)
+        )
+        self.row(fl, self.reset_filter, self.button("Сравнение", self.toggle_compare))
+        fl.addWidget(
+            self.label(
+                "Режимы шва используют исходные GV. Возможны ореолы и усиление шума. Сверяйте с оригиналом, удерживая пробел на снимке."
+            )
+        )
+        fl.addStretch()
+        self.snr_page = QWidget()
+        self.side.addTab(self.snr_page, "SNR")
+        options = QVBoxLayout(self.snr_page)
+        self.size_box = QComboBox()
+        self.size_box.addItems([f"{w} × {h} px" for w, h in SIZES])
+        self.choose_snr = self.button("Указать центр", self.start_snr)
+        self.row(
+            options,
+            self.size_box,
+            self.choose_snr,
+            self.button("Сброс", self.clear_snr),
+        )
+        self.sx = QSpinBox()
+        self.sy = QSpinBox()
+        self.row(
+            options,
+            QLabel("X₀"),
+            self.sx,
+            QLabel("Y₀"),
+            self.sy,
+            self.button("Замер", self.measure),
+        )
+        self.snr_info = self.label()
+        self.snr_info.setStyleSheet("background:#202d39;color:#ffcf76;padding:5px")
+        options.addWidget(self.snr_info)
+        options.addWidget(
+            self.label(
+                "X₀, Y₀ — левый верхний пиксель в исходном кадре, от 0. GV без линеаризации. Не для нормативной оценки."
+            )
+        )
+        options.addStretch()
+        self.view.placed.connect(self.place_snr)
+        self.size_box.currentIndexChanged.connect(self.size_changed)
+        for spin in (self.sx, self.sy):
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(self.measure)
+        self.side.currentChanged.connect(self.sync_snr)
+        self.filter_mode.currentIndexChanged.connect(self.filter_changed)
+        self.strength.valueChanged.connect(self.filter_changed)
+        self.gv_button = QPushButton("Профиль GV  ·  Ctrl+G")
+        self.gv_button.setCheckable(True)
+        self.gv_button.setStyleSheet(
+            "QPushButton:checked{background:#155955;border-color:#44d7c6}"
+        )
+        self.centralWidget().layout().itemAt(0).layout().insertWidget(4, self.gv_button)
+        self.gv_button.clicked.connect(
+            lambda: self.gv_dock.setVisible(self.gv_button.isChecked())
+        )
+        shortcut = QShortcut(QKeySequence("Ctrl+G"), self)
+        shortcut.activated.connect(self.gv_button.click)
+        self.shortcuts.append(shortcut)
+        self.view.cancelled.connect(lambda: self.tool("pan"))
+        self.side.currentChanged.connect(lambda: self.cancel_pick())
+        self.gv_dock.visibilityChanged.connect(self.visibility)
+        self.gv_dock.hide()
+        self.sync_gv()
 
-    def update_archive_summary(self):
-        with closing(database_connect(self.archive_db)) as db:
-            self.archive_summary.setText(stats(db))
+        self.compact_ui()
+        self.gap_label = self.label()
+        self.gap_button = self.button("H · Последняя линия", self.gap_measure)
+        self.gap_reset = self.button("Сброс H", self.gap_clear)
+        area = self.tabs.widget(1).widget().layout()
+        group = QVBoxLayout()
+        group.addWidget(QLabel("ТЕПЛОВОЙ ЗАЗОР"))
+        self.row(group, self.gap_button, self.gap_reset)
+        group.addWidget(self.gap_label)
+        area.insertLayout(0, group)
+        self.gap_sync()
+        hot = QShortcut(QKeySequence("Ctrl+Alt+V"), self)
+        hot.activated.connect(self.vision_preset)
+        self.shortcuts.append(hot)
 
-    def open_archive(self):
+    def compact_ui(self):
+        from PySide6.QtWidgets import QMenu
+        from PySide6.QtGui import QIcon, QPixmap
+        from PySide6.QtSvg import QSvgRenderer
+
+        def icon(path, color="#c6d5e5"):
+            svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" stroke="{color}" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+            pix = QPixmap(36, 36)
+            pix.fill(Qt.GlobalColor.transparent)
+            with QPainter(pix) as painter:
+                QSvgRenderer(svg.encode()).render(painter)
+            pix.setDevicePixelRatio(2)
+            return QIcon(pix)
+
+        def group(title, entries):
+            btn = QPushButton(title)
+            menu = QMenu(btn)
+            btn.setMenu(menu)
+            for name, fn in entries:
+                if not name:
+                    menu.addSeparator()
+                else:
+                    menu.addAction(name).triggered.connect(
+                        lambda checked=False, f=fn: f()
+                    )
+            return btn
+
+        def take(layout):
+            widgets = []
+            while layout.count():
+                obj = layout.takeAt(0).widget()
+                if obj is not None:
+                    obj.hide()
+                    widgets.append(obj)
+            return widgets
+
+        def add(layout, *widgets):
+            for widget in widgets:
+                layout.addWidget(widget)
+                widget.show()
+
+        self.setStyleSheet(COMPACT_STYLE)
+        main = self.centralWidget().layout()
+        head = main.itemAt(0).layout()
+        bar = main.takeAt(1).layout()
+        buttons = take(bar)
+        logo = take(head)[0]
+        logo.setText(
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.6 VISION</span>'
+        )
+        head.setSpacing(6)
+        head.setContentsMargins(5, 3, 5, 5)
+        opening = group(
+            "Открыть",
+            [
+                ("Файлы DCM    Ctrl+O", self.open_files),
+                ("Папки DCM и подпапки", self.open_folder),
+                ("", None),
+                ("Запустить автоимпорт", self.start_watch),
+                ("Остановить автоимпорт", self.stop_watch),
+            ],
+        )
+        opening.setObjectName("primary")
+        opening.setIcon(icon("M2 19V5h7l3 3h9v3M2 19h17l3-8H5z", "#ffffff"))
+        archive_btn = buttons[0]
+        archive_btn.setIcon(icon("M3 4h18v5H3z M5 9v11h14V9 M10 13h4"))
+        self.cards_button.setText("Дефекты")
+        self.cards_button.setIcon(icon("M4 5h16v15H4z M8 10h8M8 15h5"))
+        self.gv_button.setText("Профиль GV")
+        self.gv_button.setIcon(icon("M2 12h5l3-8 4 16 3-8h5", "#5de0cc"))
+        for b, key in [
+            (archive_btn, "Ctrl+J"),
+            (self.cards_button, "Ctrl+K"),
+            (self.gv_button, "Ctrl+G"),
+        ]:
+            b.setStyleSheet("")
+            b.setToolTip(key)
+        view = group(
+            "Вид",
+            [
+                ("Вписать    F4", self.fit_view),
+                ("Масштаб 1:1", lambda: self.view.set_zoom(1)),
+                ("Лента экспозиций", self.toggle_strip),
+                ("Сравнение с оригиналом", self.toggle_compare),
+                ("", None),
+                ("Боковые панели    Tab", self.toggle_panels),
+                ("Полный экран    F11", self.fullscreen),
+            ],
+        )
+        vm = view.menu()
+        for name, obj in [
+            ("Сохранять масштаб", self.keep_view),
+            ("Плавное увеличение", self.smooth),
+            ("Лупа    L", self.lens),
+        ]:
+            obj.hide()
+            action = vm.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(obj.isChecked())
+            action.toggled.connect(obj.setChecked)
+            obj.toggled.connect(action.setChecked)
+        zoom = vm.addMenu("Увеличение лупы")
+        for factor in ("2", "4", "8", "16"):
+            zoom.addAction(factor + "×").triggered.connect(
+                lambda checked=False, f=factor: self.lens_factor.setCurrentText(f)
+            )
+        more = group(
+            "Ещё",
+            [
+                ("Анализ контраста    F3", self.analyze),
+                ("Диагностика    Ctrl+D", self.export_diagnostic),
+                ("", None),
+                ("Сохранить карточку    Ctrl+S", self.save_record),
+                ("Проект отчёта PDF    Ctrl+P", self.export_pdf),
+            ],
+        )
+        logo.setToolTip("RedUsersLab · by Алексей Ефесов")
+        add(head, logo)
+        head.addSpacing(15)
+        add(head, opening, archive_btn, self.cards_button, self.gv_button)
+        head.addStretch()
+        credit = QLabel("© Алексей Ефесов")
+        credit.setStyleSheet("color:#9baec3;font-size:12px;padding-right:10px")
+        add(head, credit, view, more)
+        left = self.left_panel.layout()
+        left.setSpacing(6)
+        left.itemAt(0).widget().setText("СНИМКИ")
+        for j in (0, 2):
+            left.itemAt(j).widget().setObjectName("caption")
+        left.setStretch(1, 1)
+        left.setStretch(3, 4)
+        self.files.setMinimumHeight(43)
+        self.watch_status.setWordWrap(True)
+        self.watch_status.setStyleSheet("color:#8294a9;font-size:11px")
+        left.addWidget(self.watch_status)
+        self.watch_status.show()
+        self.source_info.hide()
+        details = QPushButton("Параметры снимка")
+        details.clicked.connect(
+            lambda: self.info_message(self.source_info.text() or "Откройте снимок")
+        )
+        left.insertWidget(left.indexOf(self.source_info), details)
+        nav = left.itemAt(4).layout()
+        for j, path in enumerate(("M15 5l-7 7 7 7", "M9 5l7 7-7 7")):
+            b = nav.itemAt(j).widget()
+            b.setIcon(icon(path))
+            b.setText("")
+            b.setFixedWidth(33)
+            b.setToolTip(("Предыдущая", "Следующая")[j] + " экспозиция")
+        nav.itemAt(2).widget().setText("К непросмотр.")
+        center = self.compare_splitter.parentWidget().layout()
+        tools = center.itemAt(3).layout()
+        old = take(tools)
+        take(center.takeAt(4).layout())
+        self.pointer_buttons = dict(zip(("pan", "line", "roi", "annotation"), old[:4]))
+        for btn, path in zip(
+            old[:4],
+            (
+                "M12 2v20M2 12h20M9 5l3-3 3 3M5 9l-3 3 3 3M19 9l3 3-3 3M9 19l3 3 3-3",
+                "M3 16L16 3l5 5L8 21z M7 12l3 3M11 8l2 2M15 4l3 3",
+                "M3 9V4h5M16 4h5v5M3 15v5h5M16 20h5v-5",
+                "M3 4h12l6 6-11 11-7-7zM8 9h1",
+            ),
+        ):
+            btn.setIcon(icon(path))
+        old[0].setText("Рука")
+        orientation = group(
+            "Поворот",
+            [
+                ("Влево на 90°", lambda: self.rotate(-90)),
+                ("Вправо на 90°", lambda: self.rotate(90)),
+                ("Отразить по вертикали", lambda: self.flip("flip_v")),
+                ("Отразить по горизонтали", lambda: self.flip("flip_h")),
+                ("Сброс ориентации", self.reset_orientation),
+            ],
+        )
+        tools.setSpacing(4)
+        tools.addStretch()
+        add(tools, *old[:4], self.line_button, orientation)
+        tools.addStretch()
+        self.tool("pan")
+        self.cursor_label.setStyleSheet("color:#98afc4;padding:5px")
+        self.title_label.setStyleSheet(
+            "color:#c7d4e4;font-weight:600;padding:7px;background:#171e28"
+        )
+        self.tabs.tabBar().hide()
+        self.section = QComboBox()
+        self.section.setObjectName("section")
+        self.section.addItems([self.tabs.tabText(i) for i in range(self.tabs.count())])
+        self.section.currentIndexChanged.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.section.setCurrentIndex)
+        self.section.setCurrentIndex(self.tabs.currentIndex())
+        self.inspector = QWidget()
+        panel = QVBoxLayout(self.inspector)
+        panel.setContentsMargins(4, 4, 4, 4)
+        panel.addWidget(self.section)
+        self.splitter.replaceWidget(2, self.inspector)
+        panel.addWidget(self.tabs)
+        self.tabs.show()
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setSizes([206, 1040, 294])
+        for i in range(3):
+            self.splitter.setStretchFactor(i, int(i == 1))
+        proc = self.tabs.widget(0).widget().layout()
+        grid = proc.takeAt(1).layout()
+        take(grid)
+        presets = group(
+            "Все профили",
+            [(n, lambda key=n: self.apply_profile(key)) for n in dv.PROFILES],
+        )
+        quick = QHBoxLayout()
+        quick.setSpacing(4)
+        for key in ("Оригинал", "PRO"):
+            quick.addWidget(self.button(key, lambda n=key: self.apply_profile(n)))
+        quick.addWidget(presets)
+        proc.insertLayout(1, quick)
+        proc.insertWidget(0, QLabel("Режим обработки"))
+        advanced = QPushButton("Тонкая настройка")
+        advanced.setCheckable(True)
+        for i in range(5, 10):
+            slider, spin = list(self.controls.values())[i]
+            for obj in (proc.itemAt(4 + 2 * i).widget(), slider, spin):
+                obj.hide()
+                advanced.toggled.connect(obj.setVisible)
+        for i in range(24, proc.count()):
+            item = proc.itemAt(i)
+            extras = (
+                [item.widget()]
+                if item.widget()
+                else (
+                    [
+                        item.layout().itemAt(j).widget()
+                        for j in range(item.layout().count())
+                    ]
+                    if item.layout()
+                    else []
+                )
+            )
+            for obj in extras:
+                if obj:
+                    obj.hide()
+                    advanced.toggled.connect(obj.setVisible)
+        advanced.setText("Расширенные настройки")
+        proc.insertWidget(14, advanced)
+        self.focus_mode = QComboBox()
+        self.focus_mode.addItems(FILTERS)
+        self.focus_mode.setToolTip(
+            "Ctrl+E — включить или отключить усиление текущего кадра. Пробел на снимке — оригинал."
+        )
+        self.focus_power = QSlider(Qt.Orientation.Horizontal)
+        self.focus_power.setRange(0, 100)
+        self.focus_level = QLabel()
+        self.focus_button = self.button("Шов  ·  Ctrl+E", self.toggle_focus)
+        self.focus_button.setToolTip(
+            "Вернуть предыдущую обработку без дополнительного фильтра"
+        )
+        self.focus_mode.activated.connect(self.select_focus)
+        self.focus_power.valueChanged.connect(self.strength.setValue)
+        focus_row = QHBoxLayout()
+        focus_row.addWidget(self.focus_button)
+        focus_row.addWidget(self.focus_mode, 1)
+        proc.insertLayout(3, focus_row)
+        power = QHBoxLayout()
+        self.vision_button = self.button("VISION", self.vision_preset)
+        self.vision_button.setToolTip("PRO + VISION 65 % · Ctrl+Alt+V. Сбрасывает ручное окно текущего кадра.")
+        self.vision_button.setStyleSheet("color:#52e5cf;font-weight:600")
+        power.addWidget(self.vision_button)
+        power.addWidget(self.focus_power, 1)
+        power.addWidget(self.focus_level)
+        proc.insertLayout(4, power)
+        shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
+        shortcut.activated.connect(self.toggle_focus)
+        self.shortcuts.append(shortcut)
+        quiet = QHBoxLayout()
+        self.quiet_button = QPushButton("Зерно ↓")
+        self.quiet_button.setCheckable(True)
+        self.quiet_button.setToolTip(
+            "Ctrl+Shift+N — адаптивное подавление зерна. Слабые детали могут сгладиться. Для сверки удерживайте пробел на снимке."
+        )
+        self.quiet_power = QSlider(Qt.Orientation.Horizontal)
+        self.quiet_power.setRange(1, 100)
+        self.quiet_value = QLabel()
+        self.quiet_power.setToolTip(
+            "Сила дополнительного фильтра. Работает отдельно от шумоподавления профиля."
+        )
+        for item in (self.quiet_button, self.quiet_power, self.quiet_value):
+            quiet.addWidget(item)
+        proc.insertLayout(5, quiet)
+        self.weld_job = None
+        self.weld_generation = 0
+        self.weld_button = QPushButton("Автошов")
+        self.weld_button.setCheckable(True)
+        self.weld_button.setToolTip(
+            "Ctrl+W — искать область шва при смене кадра. Контур ориентировочный. Пробел на снимке скрывает его."
+        )
+        self.band_width = QSpinBox()
+        self.band_width.setRange(50, 180)
+        self.band_width.setSingleStep(5)
+        self.band_width.setValue(100)
+        self.band_width.setSuffix(" %")
+        self.band_width.setToolTip(
+            "Ширина зоны относительно расчётной. 100 % — исходная ширина."
+        )
+        self.band_width.setEnabled(False)
+        self.band_width.valueChanged.connect(self.change_band)
+        self.weld_button.toggled.connect(self.search_weld)
+        self.weld_note = self.label("Ориентировочная область шва")
+        self.weld_note.setStyleSheet("color:#77dbc8;font-size:11px")
+        self.weld_note.hide()
+        controls = QHBoxLayout()
+        controls.addWidget(self.weld_button, 1)
+        self.jump_weld = self.button("К шву", self.fit_weld)
+        self.jump_weld.setToolTip(
+            "Увеличить область шва · Ctrl+Shift+W. F4 — весь кадр"
+        )
+        self.jump_weld.setEnabled(False)
+        jump = QShortcut(QKeySequence("Ctrl+Shift+W"), self)
+        jump.activated.connect(self.fit_weld)
+        self.shortcuts.append(jump)
+        controls.addWidget(self.jump_weld)
+        controls.addWidget(self.band_width)
+        proc.insertLayout(6, controls)
+        proc.insertWidget(7, self.weld_note)
+        self.setup_bands(proc)
+        self.review = Review(self, head, icon)
+        self.ai_button = self.button("AI · Центр", self.open_ai)
+        self.ai_button.setToolTip("Статистика и выборки по архиву · Ctrl+Shift+A")
+        self.ai_button.setStyleSheet("color:#66e2c6;background:#173334;border:1px solid #296661")
+        head.insertWidget(head.indexOf(self.review.toggle)+1,self.ai_button)
+        ai_key = QShortcut(QKeySequence("Ctrl+Shift+A"), self)
+        ai_key.activated.connect(self.open_ai)
+        self.shortcuts.append(ai_key)
+        self.options.layout().addWidget(
+            self.button("Заменить контур по ROI", self.use_box)
+        )
+        seam_key = QShortcut(QKeySequence("Ctrl+W"), self)
+        seam_key.activated.connect(self.weld_button.click)
+        self.shortcuts.append(seam_key)
+
+        self.quiet_button.toggled.connect(self.quiet_changed)
+        self.quiet_power.valueChanged.connect(self.quiet_changed)
+        key = QShortcut(QKeySequence("Ctrl+Shift+N"), self)
+        key.activated.connect(self.quiet_button.click)
+        self.shortcuts.append(key)
+        self.sync_focus()
+        proc.setSpacing(5)
+        self.statusBar().showMessage(
+            "Ctrl+O   Открыть снимок      ·      Tab   Скрыть панели      ·      F11   Полный экран"
+        )
+
+    def apply_orientation(self):
+        super().apply_orientation()
+        if hasattr(self, "review") and self.review.active and self.review.idx >= 0:
+            self.review.select(self.review.idx)
+
+    def toggle_panels(self):
+        visible = self.left_panel.isHidden()
+        self.left_panel.setVisible(visible)
+        self.tabs.setVisible(visible and not self.review.active)
+        self.inspector.setVisible(visible)
+
+    def vision_preset(self):
+        if self.raw is None:
+            return
+        self.apply_profile("PRO")
+        self.quiet_button.setChecked(False)
+        self.strength.setValue(65)
+        self.filter_mode.setCurrentIndex(6)
+        self.view.setFocus()
+
+    def gap_sync(self):
+        if not hasattr(self, "gap_label"):
+            return
+        fr = self.current_record() if self.raw is not None else None
+        gap = (fr or {}).get("thermal_gap")
+        self.gap_reset.setEnabled(bool(gap))
+        self.gap_button.setEnabled(bool(fr and fr["lines"]))
+        msg = "Проведите линию поперёк зазора и проверьте масштаб объекта."
+        if gap:
+            msg = gap_text(gap)
+            if gap["scale"] != self.scale.value() or gap["line"] not in fr["lines"]:
+                msg += "\nЛиния или масштаб изменены. Измерьте повторно."
+        self.gap_label.setText(msg)
+
+    def gap_measure(self, index=-1):
+        fr = self.current_record()
+        if self.raw is None or not fr or not fr["lines"]:
+            return
+        scale = self.scale.value()
+        if not scale:
+            self.info_message("Сначала откалибруйте масштаб объекта по мернику.")
+            return
+        gap = gap_value(fr["lines"][index], scale)
+        if not gap:
+            self.info_message("Проверьте длину линии и масштаб.")
+            return
+        prompt = gap_text(gap) + "\n\nПодтвердите масштаб в плоскости объекта и применимость диапазона. Сохранить H для этой экспозиции?"
+        if fr.get("thermal_gap"):
+            prompt += "\nПрежняя запись H будет заменена."
+        if QMessageBox.question(self, "Тепловой зазор", prompt,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        if fr is self.current_record() and gap["line"] in fr["lines"] and scale == self.scale.value():
+            fr["thermal_gap"] = gap
+            self.gap_sync()
+            self.mark_dirty()
+            self.tabs.setCurrentIndex(1)
+
+    def gap_clear(self):
+        fr = self.current_record()
+        if fr and fr.get("thermal_gap") and QMessageBox.question(
+                self, "Тепловой зазор", "Удалить запись H этой экспозиции?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            fr.pop("thermal_gap", None)
+            self.gap_sync()
+            self.mark_dirty()
+
+    def populate_lines(self, menu, hit):
+        super().populate_lines(menu, hit)
+        if hit is None:
+            return
+        token = self.frame_token
+
+        def choose(index):
+            if token != self.frame_token:
+                return
+            self.gv_dock.show()
+            self.selector.setCurrentIndex(hit)
+            self.band.setCurrentIndex(index)
+
+        menu.addSeparator()
+        line = list(self.current_record()["lines"][hit])
+        def measure_selected():
+            if token == self.frame_token and hit < len(self.current_record()["lines"]) and self.current_record()["lines"][hit] == line:
+                self.gap_measure(hit)
+        menu.addAction("H · Тепловой зазор").triggered.connect(measure_selected)
+        for i, width in enumerate(WIDTHS):
+            action = menu.addAction(f"Профиль GV · {width} px")
+            action.triggered.connect(lambda checked=False, j=i: choose(j))
+
+    def start_snr(self):
+        if self.raw is None:
+            return
+        self.tool("roi")
+        self.view.picking = "SNR"
+        self.choose_snr.setText("Щёлкните…")
+        self.statusBar().showMessage(
+            "Щёлкните по центру области SNR. Правая кнопка отменяет выбор."
+        )
+
+    def set_xy(self, x, y):
+        w, h = SIZES[self.size_box.currentIndex()]
+        for spin, value, limit in (
+            (self.sx, x, self.raw.shape[1] - w),
+            (self.sy, y, self.raw.shape[0] - h),
+        ):
+            spin.blockSignals(True)
+            spin.setRange(0, max(0, limit))
+            spin.setValue(value)
+            spin.blockSignals(False)
+
+    def size_changed(self, *args):
+        if self.raw is None:
+            return
+        old = self.view.snr_rect
+        if old:
+            self.place_snr(old[0] + old[2] // 2, old[1] + old[3] // 2)
+        else:
+            self.set_xy(self.sx.value(), self.sy.value())
+
+    def place_snr(self, x, y):
+        if self.raw is None:
+            return
+        w, h = SIZES[self.size_box.currentIndex()]
+        self.set_xy(x - w // 2, y - h // 2)
+        self.measure()
+
+    def measure(self, *args):
+        if self.raw is None:
+            return
+        self.cancel_pick()
+        fr = self.current_record()
+        x, y = self.sx.value(), self.sy.value()
+        w, h = SIZES[self.size_box.currentIndex()]
+        if w > self.raw.shape[1] or h > self.raw.shape[0]:
+            self.view.snr_rect = None
+            self.view.update()
+            self.snr_info.setText("Кадр меньше выбранного окна")
+            return
+        fr["gv_snr"] = [x, y, w, h]
+        self.mark_dirty()
+        self.sync_snr()
+
+    def clear_snr(self):
+        self.cancel_pick()
+        fr = self.current_record()
+        if fr is not None:
+            fr.pop("gv_snr", None)
+            self.mark_dirty()
+        self.sync_snr()
+
+    def sync_snr(self, *args):
+        self.view.snr_rect = None
+        self.view.update()
+        self.snr_info.setText("Выберите размер и укажите центр или координаты.")
+        if (
+            self.raw is None
+            or not self.gv_dock.isVisible()
+            or self.side.currentWidget() != self.snr_page
+        ):
+            return
+        rect = self.current_record().get("gv_snr")
+        if not rect:
+            self.set_xy(0, 0)
+            return
+        x, y, w, h = rect
+        try:
+            m, s, r, med = snr_raw(self.raw, x, y, w, h)
+        except ValueError as exc:
+            self.snr_info.setText(str(exc))
+            return
+        self.size_box.blockSignals(True)
+        self.size_box.setCurrentIndex(SIZES.index((w, h)))
+        self.size_box.blockSignals(False)
+        self.set_xy(x, y)
+        self.view.snr_rect = (x, y, w, h, r)
+        self.snr_info.setText(
+            f"GV {number(m)}    σ {number(s)}\nSNR GV {number(r)}    Медиана по линиям {number(med)}"
+        )
+        self.snr_info.setToolTip(
+            "Среднее / σ по всем пикселям и медиана отношений по короткой стороне. σ с делителем N. При нулевой σ показано тире."
+        )
+
+    def visibility(self, visible):
+        self.gv_button.setChecked(visible)
+        if not visible:
+            self.cancel_pick()
+        self.sync_gv()
+
+    def cancel_pick(self):
+        if self.view.picking:
+            self.tool("pan")
+
+    def tool(self, name):
+        if getattr(self.view, "picking", None) == "manual":
+            self.review.add_box.setText("+  Обвести вручную")
+        self.view.picking = None
+        if hasattr(self, "choose_snr"):
+            self.choose_snr.setText("Указать центр")
+        super().tool(name)
+        for key, btn in getattr(self, "pointer_buttons", {}).items():
+            btn.setProperty("active", name == key)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.update()
+        if hasattr(self, "a_button"):
+            self.a_button.setText("A · Объект")
+            self.b_button.setText("B · Фон")
+
+    def pick(self, name):
+        if self.raw is None:
+            return
+        self.tool("roi")
+        self.view.picking = name
+        (self.a_button if name == "A" else self.b_button).setText(name + " · Выделите…")
+        self.statusBar().showMessage(
+            "Выделите прямоугольник "
+            + name
+            + " на снимке. Правый клик отменяет выделение."
+        )
+
+    def on_selection(self, kind, data):
+        if kind == "roi" and self.view.picking == "manual":
+            self.review.finish_manual(data)
+            return
+        if kind == "roi" and self.view.picking:
+            fr = self.current_record()
+            if fr is not None and self.raw is not None:
+                fr.setdefault("gv_regions", {})[self.view.picking] = list(data)
+                self.mark_dirty()
+            self.tool("pan")
+            self.refresh_regions()
+            return
+        tab = self.tabs.currentIndex()
+        super().on_selection(kind, data)
+        if kind == "line" and self.gv_dock.isVisible():
+            self.tabs.setCurrentIndex(tab)
+            self.selector.setCurrentIndex(self.selector.count() - 1)
+
+    def fit_weld(self):
+        view = self.view
+        if not view.weld_tracks or view.image is None:
+            return
+        vertical, tracks = view.weld_tracks
+        x0 = min(float(u.min()) for u, v, r in tracks)
+        x1 = max(float(u.max()) for u, v, r in tracks)
+        y0 = min(float((v - r * view.weld_width).min()) for u, v, r in tracks)
+        y1 = max(float((v + r * view.weld_width).max()) for u, v, r in tracks)
+        if vertical:
+            x0, y0, x1, y1 = y0, x0, y1, x1
+        view.center_x = (x0 + x1) / 2
+        view.center_y = (y0 + y1) / 2
+        dx, dy = max(1, x1 - x0), max(1, y1 - y0)
+        if view.rotation % 180:
+            dx, dy = dy, dx
+        view.set_zoom(0.84 * min(view.width() / dx, view.height() / dy))
+        view.setFocus()
+
+    def change_band(self, value):
+        self.view.weld_width = value / 100.0
+        if self.view.weld_tracks and self.raw is not None:
+            self.current_record()["weld_pct"] = value
+            self.mark_dirty()
+            self.changed_shape()
+        self.view.update()
+
+    def reset_weld(self):
+        self.edit_band.setChecked(False)
+        self.edits.clear()
+        self.options.hide()
+        self.view.drag_band = None
+        self.weld_generation += 1
+        if self.weld_job is not None:
+            self.weld_job.cancel()
+            self.weld_job = None
+        self.jump_weld.setEnabled(False)
+        self.view.weld_tracks = None
+        self.find_hints()
+        self.view.update()
+        self.band_width.setEnabled(False)
+        self.weld_note.setVisible(self.weld_button.isChecked())
+        self.weld_note.setText("Ожидание снимка")
+
+    def search_weld(self, *args):
+        self.reset_weld()
+        if self.raw is not None and self.inside_only.isChecked():
+            self.render_band()
+        if self.raw is None or not self.weld_button.isChecked():
+            return
+        fr = self.current_record()
+        self.band_width.setValue(fr.get("weld_pct", 100))
+        key = (self.frame_token, self.weld_generation)
+        self.weld_note.setText("Поиск по исходным GV…")
+
+        def finish(result, message=None):
+            if key != (self.frame_token, self.weld_generation):
+                return
+            self.weld_job = None
+            self.view.weld_tracks = WeldTools.arrays(result)
+            self.ready_shape()
+            self.view.weld_hidden = self.space_held
+            self.view.update()
+            self.jump_weld.setEnabled(result is not None)
+            self.band_width.setEnabled(result is not None)
+            if result is None:
+                self.weld_note.setText(
+                    message or "Шов не найден уверенно. Проверьте кадр вручную."
+                )
+            else:
+                self.weld_note.setText(f"Зон: {len(result[1])}  ·  Проверьте контуры")
+
+            if result is None:
+                self.review.sync()
+
+        if fr.get("manual_weld"):
+            finish(fr["manual_weld"])
+            self.weld_note.setText("Ручные границы · сохранены для кадра")
+            return
+        self.weld_job = self.submit(
+            WeldRegion.locate,
+            (self.raw, self.frames[self.index]["photo"]),
+            finish,
+            lambda reason: finish(None, "Ошибка поиска: " + reason),
+            background=True,
+        )
+
+    def open_ai(self):
         if not self.save_record():
             return
-        dlg = ArchiveDialog(self, self.archive_db)
-        try:
-            dlg.exec()
-            path = dlg.requested_open
-        finally:
-            dlg.shutdown()
-            dlg.deleteLater()
-        self.update_archive_summary()
-        if path:
-            self.add_files([path], True)
+        dialog = AICenter.Center(self)
+        dialog.exec()
+        row = dialog.target
+        dialog.deleteLater()
+        if row:
+            self.open_ai_row(row)
 
-    def get_current_journal_link(self):
-        if self.record is None or self.raw is None:
-            raise ValueError("Откройте DCM и дождитесь загрузки кадра.")
-        engine.verify_source(self.path, self.stamp)
-        with closing(database_connect(self.archive_db)) as db:
-            row = db.execute(
-                """SELECT j.*,l.path AS linked_path,l.confirmed AS confirmed_at FROM journal j
-    JOIN links l ON l.journal_id=j.id WHERE l.path=? AND l.size=? AND l.mtime=?""",
-                (normalized_path(self.path), *self.stamp),
-            ).fetchone()
-            if not row:
-                raise ValueError("Нет связи. Проверьте соответствие в архиве (Ctrl+J).")
-            return dict(row)
+    def open_ai_row(self,row):
+        if self.review.active:
+            self.review.toggle.click()
+        token = self.file_token
+        self.add_files([row["path"]],True)
+        if self.file_token != token and self.stamp == row["stamp"]:
+            self.ai_pending = (self.file_token,row)
 
-    def show_current_link(self):
-        try:
-            r = self.get_current_journal_link()
-            box = QMessageBox(self)
-            box.setTextFormat(Qt.TextFormat.PlainText)
-            box.setText(
-                f"""Заключение {r['report']} от {r['control_date']}
-Линия {r['line']}    Стык {r['joint']}
-Размер {r['dimension']}    Категория {r['category']}
-Клеймо {r['welder']}    Результат {r['result']}
-U: {r['defects']}
-{('Подтверждено ' + r['confirmed_at']) if r['confirmed_at'] else 'Автосвязь по номеру. Сверьте маркировку.'}"""
-            )
-            box.exec()
-        except Exception as exc:
-            self.error(exc)
-
-    def transfer_journal_card(self):
-        try:
-            r = self.get_current_journal_link()
-            if not self.save_record():
-                return
-            v = r["exposures"]
-            if v.isdecimal() and int(v) != len(self.frames):
-                if not ask(
-                    self,
-                    f"В столбце V указано {v}, в DCM экспозиций: {len(self.frames)}. Проверьте соответствие. Продолжить?",
-                ):
-                    return
-            fields = {
-                k: self.card_fields[k]
-                for k in "joint line drawing material welder category diameter thickness report date contractor".split()
-            }
-            additions = {}
-            conflicts = []
-            for key in [*fields, "journal_u"]:
-                val = r[{"date": "control_date", "journal_u": "defects"}.get(key, key)]
-                current = (
-                    fields[key].text()
-                    if key in fields
-                    else self.journal_u.toPlainText()
-                ).strip()
-                if not val:
-                    continue
-                if not current:
-                    additions[key] = val
-                elif current != val:
-                    conflicts.append(key)
-            if not ask(
-                self,
-                f"""Заключение {r['report']}    Линия {r['line']}    Стык {r['joint']}
-{"" if r["confirmed_at"] else "Автосвязь. Сверьте стык и линию на снимке."}
-Заполнить пустые поля ({len(additions)})?
-Сохранить прежние значения при расхождениях: {', '.join(conflicts) or 'расхождений нет'}.
-Решение специалиста не изменится.""",
-            ):
-                return
-            if self.get_current_journal_link() != r:
-                raise ValueError("Связь изменилась. Повторите перенос.")
-            for key, val in additions.items():
-                if key == "journal_u":
-                    self.journal_u.setPlainText(val)
-                else:
-                    fields[key].setText(val)
-            self.record["journal_import"] = dict(
-                journal_id=r["id"],
-                row_number=r["row_number"],
-                link_method="manual" if r["confirmed_at"] else "auto",
-                source_report=r["report"],
-                source_result=r["result"],
-                source_u=r["defects"],
-                source_values=json.loads(r["original_row"]),
-                imported_at=time_now(),
-                conflicts=conflicts,
-            )
-            if self.save_record():
-                self.tabs.setCurrentIndex(2)
-                self.info_message(
-                    f"Заполнено полей: {len(additions)}. Результат журнала: {r['result']}"
-                )
-        except Exception as exc:
-            self.error(exc)
-
-    def backup_archive(self):
-        target, _ = QFileDialog.getSaveFileName(
-            self,
-            "Новая копия базы",
-            str(Path.home() / datetime.now().strftime("Archive_%Y%m%d_%H%M%S.sqlite3")),
-            "SQLite (*.sqlite3)",
-        )
-        if not target:
+    def focus_ai_row(self, token, frame_token, row):
+        if (token,frame_token) != (self.file_token,self.frame_token) or self.raw is None:
             return
-        try:
-            path = Path(target)
-            if path.suffix.lower() != ".sqlite3":
-                raise ValueError("Требуется расширение .sqlite3")
-            path.touch(exist_ok=False)
-            try:
-                with (
-                    closing(database_connect(self.archive_db)) as source,
-                    closing(sqlite3.connect(path)) as dest,
-                ):
-                    source.backup(dest)
-            except Exception:
-                path.unlink(missing_ok=True)
-                raise
-            self.info_message(
-                "Копия базы создана. Снимки, карточки и разметка хранятся отдельно."
-            )
-        except Exception as exc:
-            self.error(exc)
+        if row["exposure"] != self.index+1:
+            self.ai_pending = (token,row)
+            self.exposures.setCurrentRow(row["exposure"]-1)
+            return
+        if row["box"]:
+            self.review.toggle.setChecked(True)
+            self.review.mode.setCurrentIndex(FIELDS.index(row["mode"]) if row["mode"] in FIELDS else 0)
+            self.review.sync_keep(row["key"])
+            if self.review.idx >= 0 and self.review.items[self.review.idx][0] == row["key"]:
+                self.review.focus()
+            else:
+                self.statusBar().showMessage("Состав меток изменился. Обновите центр AI.")
 
-    def open_data_directory(self):
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.data_dir.parent))):
-            self.error("Не удалось открыть каталог данных.")
+    def update_source_info(self):
+        super().update_source_info()
+        self.search_weld()
+        pending = getattr(self,"ai_pending",None)
+        self.ai_pending = None
+        if pending and pending[0] == self.file_token:
+            token, row = pending
+            frame = self.frame_token
+            QTimer.singleShot(0,lambda:self.focus_ai_row(token,frame,row))
+
+    def refresh_image(self):
+        self.view.weld_hidden = self.space_held
+        super().refresh_image()
+
+    def select_file(self, *args):
+        self.cancel_pick()
+        token = self.file_token
+        super().select_file(*args)
+        if token != self.file_token:
+            self.reset_weld()
+        self.sync_gv()
+
+    def select_frame(self, index):
+        self.cancel_pick()
+        token = self.frame_token
+        super().select_frame(index)
+        if token != self.frame_token:
+            self.reset_weld()
+        self.sync_gv()
 
     def update_measurements(self):
-        self.view.measurement_scale = self.scale.value()
-        self.view.update()
         super().update_measurements()
+        self.sync_gv()
 
-    def toggle_measurement_labels(self):
-        self.view.show_measurements = not self.view.show_measurements
+    def sync_gv(self):
+        self.gap_sync()
+        if not hasattr(self, "gv_button"):
+            return
+        fr = self.current_record()
+        ready = self.raw is not None and fr is not None
+        for widget in (self.side, self.new_line, self.selector):
+            widget.setEnabled(ready)
+        for control, value in (
+            (self.filter_mode, fr.get("gv_filter", 0) if ready else 0),
+            (self.strength, fr.get("gv_strength", 60) if ready else 60),
+        ):
+            control.blockSignals(True)
+            if control is self.filter_mode:
+                control.setCurrentIndex(value)
+            else:
+                control.setValue(value)
+            control.blockSignals(False)
+        self.amount.setText(f"{self.strength.value()} %")
+        self.strength.setEnabled(self.filter_mode.currentIndex() > 0)
+        self.sync_focus()
+        old = self.selector.currentData()
+        self.selector.blockSignals(True)
+        self.selector.clear()
+        if ready and self.gv_dock.isVisible():
+            for i, line in enumerate(fr["lines"], 1):
+                self.selector.addItem(f"Линия № {i}", tuple(line))
+            idx = next(
+                (i for i, line in enumerate(fr["lines"]) if tuple(line) == old),
+                self.selector.count() - 1,
+            )
+            self.selector.setCurrentIndex(idx)
+        self.selector.blockSignals(False)
+        self.sync_snr()
+        self.refresh_profile()
+        self.refresh_regions()
+
+    def refresh_profile(self, *args):
+        self.view.marker = None
+        self.view.update()
+        self.csv_button.setEnabled(False)
+        self.copy_button.setEnabled(False)
+        self.graph.bounds = None
+        self.graph.assign(None, 0)
+        self.readout.setText(
+            "GV до обработки · Шаг вдоль линии до 1 px. Повторные пиксели возможны."
+        )
+        self.summary.setText("Выберите снимок" if self.raw is None else "Нужна линия")
+        if self.raw is None or self.selector.currentIndex() < 0:
+            return
+        try:
+            data = profile(
+                self.raw, self.selector.currentData(), WIDTHS[self.band.currentIndex()]
+            )
+        except ValueError as exc:
+            self.summary.setText(str(exc))
+            return
+        if self.axis.currentIndex() == 1:
+            self.graph.bounds = tuple(self.stats[:2])
+        elif self.axis.currentIndex() == 2:
+            self.graph.bounds = (
+                min(0.0, float(data[3].min())),
+                max(0.0, float(data[3].max())),
+            )
+        self.copy_button.setEnabled(True)
+        self.graph.assign(data, self.scale.value())
+        self.csv_button.setEnabled(True)
+        g = data[3]
+        self.summary.setText(
+            f"GV   min {number(g.min())}    max {number(g.max())}    среднее {number(g.mean())}"
+        )
+        self.inspect_sample(-1)
+
+    def inspect_sample(self, i):
+        data = self.graph.data
+        self.view.marker = None
+        if data is not None:
+            d, x, y, g = data
+            if i >= 0:
+                self.view.marker = (int(x[i]), int(y[i]))
+                mm = (
+                    f"   {number(d[i]*self.graph.scale)} мм" if self.graph.scale else ""
+                )
+                self.readout.setText(
+                    f"{number(d[i])} px{mm}     X {x[i]}    Y {y[i]}     GV {g[i]:.9g}"
+                )
+            else:
+                self.readout.setText(
+                    f"{len(g)} отсчётов  ·  Размах GV {number(np.ptp(g))}  ·  Наведите курсор на график"
+                )
         self.view.update()
 
-    def norm_from_card(self):
-        self.norm_group.setCurrentIndex(0)
-        try:
-            thickness = float(self.card_fields["thickness"].text().replace(",", "."))
-            if not 0 < thickness <= 1000:
-                raise ValueError()
-        except ValueError:
-            self.info_message("Укажите толщину стенки.")
+    def copy_samples(self):
+        if self.graph.data is None:
             return
-        self.norm_thickness.setValue(thickness)
-        category = (
-            re.sub(r"[\s.\-_/]+", "", self.card_fields["category"].text().upper())
-            .replace("А", "A")
-            .replace("В", "B")
-        )
-        # Only the base category is used to select the volume-defect table.
-        category = re.sub(r"\([AБB]\)$", "", category)
-        groups = {
-            "IA": 1,
-            "IБ": 1,
-            "IB": 1,
-            "IIA": 1,
-            "IIБ": 1,
-            "IIB": 1,
-            "IIIБ": 1,
-            "IIIB": 2,
-            "IVБ": 3,
-            "IVB": 3,
-            "VB": 3,
-        }
-        self.norm_group.setCurrentIndex(groups.get(category, 0))
-        self.show_norm()
-        if category in groups:
-            self.norm_output.setText(
-                self.norm_output.text()
-                + "\n\nТаблица 12.2 · Только объёмные дефекты. Для других типов проверьте отдельные требования и примечания. Подгруппа сохранена в карточке."
+        scale = self.graph.scale
+        rows = ["Экспозиция\tЛиния\tПуть px\tПуть мм\tX px\tY px\tGV"]
+        width = WIDTHS[self.band.currentIndex()]
+        if width > 1:
+            rows[0] = rows[0][:-2] + f"Среднее GV, полоса {width} px"
+        for d, x, y, g in zip(*self.graph.data):
+            values = (
+                self.index + 1,
+                self.selector.currentIndex() + 1,
+                float(d),
+                float(d * scale) if scale else "",
+                int(x),
+                int(y),
+                float(g),
             )
-        if category not in groups:
-            self.info_message("Проверьте категорию и выберите группу вручную.")
+            rows.append("\t".join(str(v).replace(".", ",") for v in values))
+        QApplication.clipboard().setText("\n".join(rows))
+        self.statusBar().showMessage(
+            f"Профиль скопирован. Отсчётов: {len(rows)-1}", 3000
+        )
+
+    def save_profile_csv(self):
+        if self.graph.data is None:
+            return
+        i = self.selector.currentIndex() + 1
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Профиль GV в новый CSV",
+            str(Path.home() / f"{self.path.stem}_E{self.index+1}_L{i}.csv"),
+            "CSV (*.csv)",
+        )
+        if not dest:
+            return
+        try:
+            dv.verify_source(self.path, self.stamp)
+            export_profile(
+                dest,
+                self.graph.data,
+                self.graph.scale,
+                self.index + 1,
+                i,
+                WIDTHS[self.band.currentIndex()],
+            )
+            self.statusBar().showMessage("Профиль GV сохранён", 3000)
+        except FileExistsError:
+            self.error("Файл существует. Выберите новое имя.")
+        except Exception as exc:
+            self.error(exc)
+
+    def clear_regions(self):
+        fr = self.current_record()
+        self.cancel_pick()
+        if fr is not None:
+            fr.pop("gv_regions", None)
+            self.mark_dirty()
+        self.refresh_regions()
+
+    def refresh_regions(self):
+        fr = self.current_record()
+        regions = (
+            fr.get("gv_regions", {})
+            if self.raw is not None and fr and self.gv_dock.isVisible()
+            else {}
+        )
+        self.view.regions = regions
+        self.view.update()
+        stats = {}
+        for name, label in self.stats_labels.items():
+            label.setText(name + "   Выделите область")
+            if name in regions:
+                try:
+                    stats[name] = region_stats(self.raw, regions[name])
+                except ValueError:
+                    label.setText(name + "   Проверьте границы")
+                    continue
+                n, m, s = stats[name]
+                label.setText(f"{name}   GV {number(m)}    σ {number(s)}    {n} px")
+        self.result.setText("Выделите объект A и фон B на одном кадре.")
+        if len(stats) == 2:
+            delta, pct = contrast(stats["A"], stats["B"])
+            text = number(pct) + " %" if pct is not None else "не определён (B = 0)"
+            ratio = cnr(stats["A"], stats["B"])
+            display = number(ratio) if ratio is not None else "не определён (σ B = 0)"
+            self.result.setText(
+                f"ΔGV  {number(delta)}    ·    Контраст  {text}\nCNR (A/B)  {display}"
+            )
+
+    def sync_quiet(self):
+        fr = self.current_record() if self.raw is not None else None
+        enabled = bool(fr and fr.get("quiet_on", False))
+        amount = int((fr or {}).get("quiet_power", 30))
+        for widget, value, setter in (
+            (self.quiet_button, enabled, self.quiet_button.setChecked),
+            (self.quiet_power, amount, self.quiet_power.setValue),
+        ):
+            old = widget.blockSignals(True)
+            setter(value)
+            widget.blockSignals(old)
+        self.quiet_button.setEnabled(fr is not None)
+        self.quiet_power.setEnabled(enabled)
+        self.quiet_value.setText(
+            f"{self.quiet_power.value()} %" if enabled else "выкл."
+        )
+
+    def quiet_changed(self, *args):
+        fr = self.current_record()
+        if self.raw is None or fr is None:
+            return
+        fr["quiet_on"] = self.quiet_button.isChecked()
+        fr["quiet_power"] = self.quiet_power.value()
+        self.sync_quiet()
+        self.queue_render()
+        if self.sender() is self.quiet_button:
+            self.view.setFocus()
+
+    def sync_focus(self):
+        if not hasattr(self, "focus_mode"):
+            return
+        ready = self.raw is not None and self.current_record() is not None
+        mode = self.filter_mode.currentIndex()
+        self.sync_quiet()
+        self.focus_mode.setEnabled(ready)
+        self.focus_mode.setCurrentIndex(mode)
+        self.focus_power.blockSignals(True)
+        self.focus_power.setValue(self.strength.value())
+        self.focus_power.blockSignals(False)
+        self.focus_level.setText(f"{self.strength.value()} %")
+        self.focus_button.setText("Выкл · Ctrl+E" if mode else "Усилить · Ctrl+E")
+        self.focus_button.setEnabled(ready)
+        self.focus_power.setEnabled(ready and mode > 0)
+
+    def select_focus(self, mode):
+        if mode and not self.strength.value():
+            self.strength.setValue(60)
+        self.filter_mode.setCurrentIndex(mode)
+        self.view.setFocus()
+
+    def toggle_focus(self):
+        fr = self.current_record()
+        if self.raw is None or fr is None:
+            return
+        mode = fr.get("gv_last_mode", 4)
+        self.select_focus(
+            0
+            if self.filter_mode.currentIndex()
+            else (mode if mode in range(1, len(FILTERS)) else 4)
+        )
+
+    def apply_profile(self, name):
+        if name == "Оригинал" and hasattr(self, "filter_mode"):
+            self.filter_mode.setCurrentIndex(0)
+            self.quiet_button.setChecked(False)
+        super().apply_profile(name)
+
+    def filter_changed(self, *args):
+        fr = self.current_record()
+        if self.raw is None or fr is None:
+            return
+        fr["gv_filter"] = self.filter_mode.currentIndex()
+        fr["gv_strength"] = self.strength.value()
+        self.strength.setEnabled(bool(fr["gv_filter"]))
+        self.amount.setText(f"{fr['gv_strength']} %")
+        if fr["gv_filter"]:
+            fr["gv_last_mode"] = fr["gv_filter"]
+        self.sync_focus()
+        self.queue_render()
+
+    def submit(self, function, arguments, success, failure=None, background=False):
+        if function is dv.process_image:
+            fr = self.current_record() or {}
+            mode = fr.get("gv_filter", 0)
+            strength = fr.get("gv_strength", 40)
+            if self.inside_only.isChecked() and self.weld_button.isChecked():
+                arguments = (
+                    self.original,
+                    self.view.weld_tracks,
+                    self.view.weld_width,
+                    fr.get("quiet_power", 30) if fr.get("quiet_on") else 0,
+                    mode,
+                    strength,
+                    *arguments,
+                )
+                function = render_inside
+            elif fr.get("quiet_on"):
+                arguments = (fr.get("quiet_power", 30), mode, strength, *arguments)
+                function = render_quiet
+            elif mode in (1, 2, 3, 4, 5, 6) and strength:
+                arguments = (mode, strength, *arguments)
+                function = render_filtered
+        return super().submit(function, arguments, success, failure, background)
+
+    def update_title(self):
+        super().update_title()
+        fr = self.current_record()
+        if self.raw is not None and fr and not self.space_held:
+            mode = fr.get("gv_filter", 0)
+            strength = fr.get("gv_strength", 40)
+            if mode in (1, 2, 3, 4, 5, 6) and strength:
+                self.title_label.setText(
+                    self.title_label.text() + f"  ·  {FILTERS[mode]} {strength}%"
+                )
+
+            if fr.get("quiet_on"):
+                self.title_label.setText(
+                    self.title_label.text()
+                    + f"  ·  Зерно ↓ {fr.get('quiet_power',30)}%"
+                )
+
+            if self.inside_only.isChecked() and self.weld_button.isChecked():
+                self.title_label.setText(
+                    self.title_label.text()
+                    + (
+                        " · Только шов"
+                        if self.view.weld_tracks
+                        else " · Оригинал без зоны"
+                    )
+                )
 
 
 def main():
+    if "--smoke-test" in sys.argv:
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as folder:
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            app = QApplication([])
+            app.setApplicationName("VisionSmoke_" + Path(folder).name)
+            app.setOrganizationName("RedUsersLabTests")
+            w = RedUsersLab153()
+            w.show()
+            app.processEvents()
+            import time
+            center = AICenter.Center(w)
+            center.show()
+            deadline = time.monotonic() + 10
+            while center.task and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            if center.task or not center.code.count():
+                raise RuntimeError("AI center smoke test failed")
+            center.reject()
+            sample = np.arange(4096, dtype=np.uint16).reshape(64, 64)
+            a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
+            if b.shape != a.shape or b.dtype != np.uint8 or not w.close():
+                raise RuntimeError("VISION smoke test failed")
+        return
     app = QApplication(sys.argv)
-    app.setApplicationName("DefectVision")
+    app.setApplicationName("RedUsersLab152Preview")
     app.setOrganizationName("DefectVisionNDT")
-    app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationDisplayName("RedUsersLab")
     app.setApplicationVersion(VERSION)
     app.setStyle("Fusion")
-    app.setStyleSheet(engine.STYLE + "QProgressBar::chunk{background:#b52b2b}")
-    sys.excepthook = engine.exception_hook
-    window = RedUsersLab151()
+    app.setStyleSheet(dv.STYLE)
+    sys.excepthook = dv.exception_hook
+    window = RedUsersLab153()
     window.showMaximized()
     sys.exit(app.exec())
 
