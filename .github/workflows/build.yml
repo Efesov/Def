@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.4.1 VISION Windows x64
+name: Build RedUsersLab 1.5.4.5 VISION Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py", "VisionPreview.py") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py", "VisionPreview.py", "AICenter.py", "Atlas.py") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py VisionPreview.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py VisionPreview.py AICenter.py Atlas.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview; assert GVTools.VERSION == '1.5.4.1' and hasattr(GVTools, 'Review')"
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas; assert GVTools.VERSION == '1.5.4.5' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -468,6 +468,41 @@ jobs:
               assert gv.review_counts(labels)['manual']==1
               assert labels[-1]['bbox']==[5,8,12,16] and labels[-1]['class_code']=='Aa'
               assert not review.reject.isEnabled()
+              import AICenter as ai
+              stop = threading.Event()
+              items = ai.collect(window.archive_db,window.data_dir,[],stop,[])
+              stats = ai.stats(items)
+              assert stats['frames']==21 and stats['manual']==1 and stats['reviewed']==1,stats
+              target = next(r for r in items if r['mode']=='manual')
+              assert ai.preview(target).ndim==2
+              output, count = ai.export_samples(root,[target,target],stop,[])
+              assert count==1
+              assert np.load(output/'000001.npy',allow_pickle=False).dtype==expected[0].dtype
+              center = ai.Center(window)
+              center.show()
+              deadline = time.monotonic()+15
+              while center.task and time.monotonic()<deadline:
+                  app.processEvents()
+                  time.sleep(0.01)
+              assert center.rows, center.message.text()
+              center.origin.setCurrentIndex(1)
+              assert center.model.rowCount()==1
+              import Atlas
+              assert len(Atlas.unique(items))==21
+              events,rulers=Atlas.intervals(items)
+              assert any(event[:2]==(40,55) for event in events),events
+              assert 1 in rulers
+              log,total=Atlas.pack(root,items,True,True,stop,[])
+              assert total["frames"]==21 and total["samples"]==2,total
+              assert Atlas.pack(root,items,True,True,stop,[])[1]["resumed"]==21
+              assert Atlas.make_bundle(log)[1]==21
+              for view in (Atlas.Map(center,target),Atlas.Gallery(center),Atlas.Collector(center)):
+                  view.show()
+                  app.processEvents()
+                  view.reject()
+              print("Atlas and collector checks passed.")
+              center.reject()
+              print("AI center checks passed.")
               review.clear.click()
               assert gv.review_counts(gv.manifest(window)[1])['manual']==0
               review.toggle.click()
@@ -488,7 +523,7 @@ jobs:
           --name RedUsersLab --contents-directory _internal
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=PySide6.QtSvg --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtSvg --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
@@ -509,7 +544,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.4.1 | Industrial Digital Radiography
+          RedUsersLab 1.5.4.5 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -522,6 +557,7 @@ jobs:
           Ctrl+Shift+W zooms to detected bands. F4 fits the entire frame.
           Ctrl+G opens raw GV profiles, A/B contrast and display filters.
           Ctrl+Shift+N toggles adaptive grain suppression per exposure.
+          Ctrl+Shift+A opens the local AI dataset center. Check all exported crops before use.
           Ctrl+Alt+V applies PRO + VISION at 65 percent. H uses a calibrated ruler.
           Ctrl+E toggles display enhancement. Verify with original (hold Space).
           Display filters may amplify noise and create halos. No AI detection.
@@ -547,7 +583,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.4.1-VISION-Windows-x64
+          name: RedUsersLab-1.5.4.5-VISION-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
