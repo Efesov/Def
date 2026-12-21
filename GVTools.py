@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.5.0 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.5.1 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import hashlib
@@ -47,7 +47,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.0"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.1"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -57,7 +57,9 @@ FILTERS = [
     "Шов · обзор",
     "Шов · детали",
     "VISION",
-    "VISION PRO",
+    "VISION PRO · A (прежний)",
+    "VISION PRO · B",
+    "AI VISION · D (эксп.)",
 ]
 COLORS = ("#47dfcf", "#ffbf69")
 CENTER = Qt.AlignmentFlag.AlignCenter
@@ -211,9 +213,12 @@ def weld_view(raw, photo, limits, settings, base, mode, strength):
 
 def render_filtered(mode, strength, *args):
     base = dv.process_image(*args)
-    if mode == 7:
+    if mode == 9:
+        return VisionPreview.ai_vision(args[0], args[1], base, strength / 100.0,
+                                      negative=args[3].get("negative", False))
+    if mode in (7, 8):
         return VisionPreview.vision_pro(args[0], args[1], base, strength / 100.0,
-                                        negative=args[3].get("negative", False))
+                                        negative=args[3].get("negative", False), clarity=mode == 8)
     if mode == 6 and strength:
         return VisionPreview.vision_preview(args[0], args[1], base, strength / 100.0)
     if mode in (4, 5):
@@ -1309,7 +1314,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.5.0 · VISION PRO · Industrial Digital Radiography"
+            "RedUsersLab 1.5.5.1 · VISION PRO · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1529,7 +1534,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.0 VISION PRO</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.1 VISION PRO</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1810,7 +1815,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         row_pro = QHBoxLayout()
         self.pro_button = self.button("VISION PRO", self.pro_preset)
         self.pro_button.setStyleSheet("background:#12645c;color:white;font-weight:bold")
-        self.pro_button.setToolTip("Профиль PRO + адаптивное усиление 65 %. Сбрасывает ручное окно.")
+        self.pro_button.setToolTip("B · Умеренная чёткость 65 %. Сбрасывает ручное окно.")
         self.split_button = QPushButton("До / после")
         self.split_button.setCheckable(True)
         self.split_button.setShortcut(QKeySequence("Ctrl+B"))
@@ -1818,6 +1823,13 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.split_button.setStyleSheet("QPushButton:checked{background:#166358;color:white}")
         self.split_button.toggled.connect(self.toggle_divider)
         row_pro.addWidget(self.pro_button)
+        self.ai_vision_button = self.button("AI VISION", self.ai_preset)
+        self.ai_vision_button.setStyleSheet("color:#ccbcff;border:1px solid #736995")
+        self.ai_vision_button.setToolTip(
+            "D · Экспериментальная локальная сеть, 65 %. Может изменить контуры. "
+            "Проверьте исходное автоокно по Ctrl+B. Сбрасывает ручное окно."
+        )
+        row_pro.addWidget(self.ai_vision_button)
         row_pro.addWidget(self.split_button)
         proc.insertLayout(3, row_pro)
         self.review = Review(self, head, icon)
@@ -1877,7 +1889,16 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.apply_profile("PRO")
         self.quiet_button.setChecked(False)
         self.strength.setValue(65)
-        self.filter_mode.setCurrentIndex(7)
+        self.filter_mode.setCurrentIndex(8)
+        self.view.setFocus()
+
+    def ai_preset(self):
+        if self.raw is None:
+            return
+        self.apply_profile("PRO")
+        self.quiet_button.setChecked(False)
+        self.strength.setValue(65)
+        self.filter_mode.setCurrentIndex(9)
         self.view.setFocus()
 
     def vision_preset(self):
@@ -2242,6 +2263,16 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def refresh_image(self):
         self.view.weld_hidden = self.space_held
         super().refresh_image()
+
+    def read_record(self):
+        super().read_record()
+        # Never reinterpret settings on an existing card, including mode 7.
+        if self.record_path.exists():
+            return
+        keys = ("mode", "gamma", "shift", "width", "sharp", "noise", "local")
+        for frame in self.record["frames"]:
+            frame["settings"].update(zip(keys, dv.PROFILES["PRO"]))
+            frame.update(gv_filter=8, gv_last_mode=8, gv_strength=65)
 
     def select_file(self, *args):
         self.cancel_pick()
@@ -2621,6 +2652,9 @@ def main():
                 from win32com.client import DispatchEx
             sample = np.arange(4096, dtype=np.uint16).reshape(64, 64)
             a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
+            ai_frame = VisionPreview.ai_vision(sample, "MONOCHROME1", a)
+            if ai_frame.shape != a.shape or ai_frame.dtype != np.uint8:
+                raise RuntimeError("AI VISION smoke test failed")
             if b.shape != a.shape or b.dtype != np.uint8 or not w.close():
                 raise RuntimeError("VISION smoke test failed")
         return
