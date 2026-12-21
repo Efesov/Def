@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.4.9 REPORT VISION Windows x64
+name: Build RedUsersLab 1.5.4.9 REPORT PDF-FIX Windows x64
 on:
   workflow_dispatch:
   push:
@@ -554,19 +554,34 @@ jobs:
               from PySide6.QtGui import QPdfWriter, QPainter
               with patch.object(MacroRK,"registry_path",return_value=root/"test-history.sqlite3"):
                   assert not MacroRK.repeated([mapped])
-                  writer = QPdfWriter(str(root/"example.pdf"))
+                  from PySide6.QtCore import QBuffer, QIODevice
+                  pdf_test_path = root/"example.pdf"
+                  pdf_data = QBuffer()
+                  if not pdf_data.open(QIODevice.OpenModeFlag.WriteOnly):
+                      raise RuntimeError("Cannot create PDF test buffer")
+                  writer = QPdfWriter(pdf_data)
                   painter = QPainter(writer)
                   painter.drawText(100,300,"REPORT")
                   painter.end()
                   del painter, writer
+                  pdf_data.close()
+                  pdf_test_path.write_bytes(bytes(pdf_data.data()))
                   (root/"example.xlsb").write_bytes(b"test")
                   MacroRK.remember_pair(mapped,root,"example")
                   assert MacroRK.repeated([mapped]) == [mapped[18]]
                   history = MacroRK.ReportHistory(window,root)
                   assert history.doc.pageCount()==1 and len(history.matches)==1
+                  moved_pdf = root/"example-moved.pdf"
+                  pdf_test_path.rename(moved_pdf)
+                  moved_pdf.rename(pdf_test_path)
                   history.search.setText("NO_MATCH_XYZ")
-                  assert history.path is None
-                  history.close()
+                  assert history.path is None and not history.pdf_buffer.isOpen()
+                  history.search.clear()
+                  assert history.doc.pageCount()==1
+                  history.reject()
+                  assert not history.pdf_buffer.isOpen()
+                  pdf_test_path.unlink()
+                  print("REPORT PDF rename and deletion passed.")
               print("MacroRK data, REPORT, Atlas and collector checks passed.")
               center.reject()
               print("AI center checks passed.")
@@ -663,7 +678,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.4.9-REPORT-VISION-Windows-x64
+          name: RedUsersLab-1.5.4.9-REPORT-PDF-FIX-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
