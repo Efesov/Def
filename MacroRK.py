@@ -602,6 +602,9 @@ class ReportHistory(QDialog):
         except ImportError:
             panel.addWidget(QLabel("Просмотр Qt PDF недоступен. Используйте кнопку «Открыть PDF»."), 1)
         else:
+            from PySide6.QtCore import QBuffer
+            # Keep the device alive for lazy rendering, without locking the source PDF.
+            self.pdf_buffer = QBuffer(self)
             self.doc = QPdfDocument(self)
             self.viewer = QPdfView()
             self.viewer.setDocument(self.doc)
@@ -654,9 +657,15 @@ class ReportHistory(QDialog):
         else:
             self.select(-1)
 
-    def select(self, index):
+    def release_preview(self):
         if self.doc is not None:
             self.doc.close()
+            self.pdf_buffer.close()
+            self.pdf_buffer.setData(b"")
+
+    def select(self, index):
+        self.release_preview()
+        self.caption.setToolTip("")
         self.path = None
         for button in self.buttons:
             button.setEnabled(False)
@@ -673,9 +682,17 @@ class ReportHistory(QDialog):
         else:
             self.buttons[0].setEnabled(True)
             if self.doc is not None:
-                self.doc.load(str(self.path))
-                if self.doc.pageCount() == 0:
-                    text += "\nНе удалось прочитать PDF"
+                from PySide6.QtCore import QIODevice
+                try:
+                    self.pdf_buffer.setData(self.path.read_bytes())
+                    if not self.pdf_buffer.open(QIODevice.OpenModeFlag.ReadOnly):
+                        raise OSError("Не удалось открыть буфер")
+                    self.doc.load(self.pdf_buffer)
+                    if self.doc.pageCount() == 0:
+                        raise ValueError("Нет доступных страниц")
+                except (OSError, ValueError, MemoryError) as exc:
+                    self.release_preview()
+                    text += f"\nНе удалось прочитать PDF — {exc}"
         if not Path(row["xlsb"]).is_file():
             text += "\nXLSB перемещён или недоступен"
         self.caption.setText(text)
@@ -690,8 +707,7 @@ class ReportHistory(QDialog):
             QMessageBox.warning(self, "REPORT", "Не удалось открыть " + str(target))
 
     def done(self, result):
-        if self.doc is not None:
-            self.doc.close()
+        self.release_preview()
         super().done(result)
 
 
