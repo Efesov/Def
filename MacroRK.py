@@ -343,13 +343,24 @@ def put(form, addr, value):
 
 def export_one(excel, template_sheet, plan, root, stem):
     fields, detail, n, split = plan
-    template_sheet.Copy()
-    result = excel.ActiveWorkbook
-    if result.Worksheets.Count != 1:
-        raise RuntimeError("Не удалось скопировать бланк.")
+    # xlWBATWorksheet creates a new, explicit one-sheet workbook.
+    result = excel.Workbooks.Add(-4167)
+    stage = "Копирование листа «Образец РК»"
     try:
+        blank = result.Worksheets(1)
+        template_sheet.Copy(blank)  # Before, even if Excel has a different active window
+        if result.Sheets.Count != 2 or result.Worksheets.Count != 2:
+            raise RuntimeError(f"После копирования листов {result.Sheets.Count}, ожидалось 2")
         form = result.Worksheets(1)
+        if form.Name != template_sheet.Name or result.Worksheets(2).Name != blank.Name:
+            raise RuntimeError("Не совпадает имя или порядок листов в новой книге")
+        stage = "Подготовка бланка"
+        form.Visible = -1
+        blank.Delete()
+        if result.Sheets.Count != 1 or result.Worksheets(1).Name != template_sheet.Name:
+            raise RuntimeError("Не удалось оставить только бланк РК")
         form.Name = "заключение РК"
+        stage = "Заполнение бланка"
         for addr, value in fields.items():
             put(form, addr, value)
         if split:
@@ -372,12 +383,17 @@ def export_one(excel, template_sheet, plan, root, stem):
         form.Calculate()
         xlsb = root / (stem + ".xlsb")
         pdf = root / (stem + ".pdf")
+        stage = "Сохранение XLSB"
         result.SaveAs(str(xlsb), 50)
+        stage = "Печать PDF"
         form.ExportAsFixedFormat(0, str(pdf), 0, False, False)
         if not xlsb.stat().st_size or not pdf.read_bytes().startswith(b"%PDF-"):
             raise OSError("Не получена пара XLSB и PDF.")
+    except Exception as exc:
+        raise RuntimeError(f"{stage} — {exc}") from exc
     finally:
-        result.Close(False)
+        with suppress(Exception):
+            result.Close(False)
     return xlsb, pdf
 
 
@@ -419,6 +435,12 @@ def generate_many(src, folder, rows, progress=None):
                     for ext in (".pdf", ".xlsb"):
                         with suppress(OSError):
                             (dest / (stem + ext)).unlink(missing_ok=True)
+                    import traceback
+                    with suppress(OSError):
+                        (dest / "RK-error.txt").write_text(
+                            f"{stem} · {i}/{len(rows)}\n" + traceback.format_exc(),
+                            encoding="utf-8-sig",
+                        )
                     raise RuntimeError(
                         f"{stem} — {exc}. Готово {i} из {len(rows)}. Папка {dest}"
                     ) from exc
