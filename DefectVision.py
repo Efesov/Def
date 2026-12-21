@@ -1787,6 +1787,9 @@ class ImageCanvas(QWidget):
         else:
             painter.drawImage(target, self.image)
 
+        if getattr(self, "split_enabled", False):
+            self.draw_reference(painter, target)
+
         def pen(color, width=1):
             value = QPen(QColor(color))
             value.setWidthF(width)
@@ -1867,7 +1870,11 @@ class ImageCanvas(QWidget):
                 )
 
                 painter.translate(-point.x(), -point.y())
-                painter.drawImage(QPointF(0, 0), self.image)
+                source = self.image
+                if (getattr(self, "split_enabled", False) and self.has_split()
+                        and self.hover.x() < self.split_x()):
+                    source = self.split_reference.image
+                painter.drawImage(QPointF(0, 0), source)
 
                 painter.restore()
 
