@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.6 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.4.8 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import hashlib
@@ -47,7 +47,8 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.6"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.8"
+AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
     "Локальный контраст",
@@ -1211,10 +1212,18 @@ QStatusBar {background:#10151c;color:#8da2b8}
 
 
 class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
+    def export_pdf(self):
+        import MacroRK
+        try:
+            row = self.get_current_journal_link()
+            MacroRK.show(self, row)
+        except Exception as exc:
+            self.error(str(exc) + "\nДля запуска без связи выберите строку в Архиве РК → Макрос РК.")
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.4.6 · VISION · Industrial Digital Radiography"
+            "RedUsersLab 1.5.4.8 · VISION · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1434,7 +1443,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.6 VISION</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.8 VISION</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1499,7 +1508,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
                 ("Диагностика    Ctrl+D", self.export_diagnostic),
                 ("", None),
                 ("Сохранить карточку    Ctrl+S", self.save_record),
-                ("Проект отчёта PDF    Ctrl+P", self.export_pdf),
+                ("Макрос РК    Ctrl+P", self.export_pdf),
+                ("Отчёт по измерениям", super().export_pdf),
             ],
         )
         logo.setToolTip("RedUsersLab · by Алексей Ефесов")
@@ -2465,6 +2475,10 @@ def main():
             if center.task or not center.code.count():
                 raise RuntimeError("AI center smoke test failed")
             center.reject()
+            import MacroRK
+            if sys.platform == "win32":
+                import pythoncom
+                from win32com.client import DispatchEx
             sample = np.arange(4096, dtype=np.uint16).reshape(64, 64)
             a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
             if b.shape != a.shape or b.dtype != np.uint8 or not w.close():
