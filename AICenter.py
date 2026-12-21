@@ -1,4 +1,4 @@
-"""RedUsersLab AI 1.5.4.5 • © Алексей Ефесов. Local review catalogue."""
+"""RedUsersLab AI 1.5.4.6 • © Алексей Ефесов. Local review catalogue."""
 
 import hashlib
 import json
@@ -37,7 +37,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 
 KEY = "indication_reviews_v1"
-VERSION = "1.5.4.5"
+VERSION = Atlas.VERSION = "1.5.4.6"
 STATUS = {
     "positive": "Подтверждено",
     "negative": "Отклонено",
@@ -157,9 +157,9 @@ def collect(db_path, folder, extra, stop, progress):
         LEFT JOIN journal j ON j.id=l.journal_id
         LEFT JOIN (SELECT jj.report_key, max(nn.reason) reason FROM match_notes nn
                    JOIN journal jj ON jj.id=nn.journal_id GROUP BY jj.report_key) n
-                   ON n.report_key=f.report_key ORDER BY f.name""")}
+                   ON n.report_key=f.report_key WHERE lower(substr(f.name,-4))='.dcm' ORDER BY f.name""")}
     for path in extra:
-        if Path(path).suffix.lower() not in dv.DCM_FORMATS:
+        if Path(path).suffix.lower() != ".dcm":
             continue
         key = archive.normalized_path(path)
         if key not in files:
