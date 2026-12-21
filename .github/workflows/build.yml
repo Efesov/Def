@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.4.6 VISION Windows x64
+name: Build RedUsersLab 1.5.4.8 VISION Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,23 +24,23 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py", "VisionPreview.py", "AICenter.py", "Atlas.py") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py VisionPreview.py AICenter.py Atlas.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
 
       - name: Install dependencies
         run: >
-          python -m pip install "PySide6>=6.7,<6.11" "numpy>=1.26,<3"
+          python -m pip install pywin32 "PySide6>=6.7,<6.11" "numpy>=1.26,<3"
           "opencv-python-headless>=4.10,<5" "pydicom>=3.0,<4"
           "tifffile>=2024.1.1" imagecodecs "pylibjpeg>=2"
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas; assert GVTools.VERSION == '1.5.4.6' and hasattr(GVTools, 'Review')"
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.4.8' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -150,6 +150,9 @@ jobs:
               sub=root/"nested"/"again"
               sub.mkdir(parents=True)
               (sub/"sample.DcM").write_bytes(b"index")
+              tests = root/"_internal"/"pydicom"/"data"/"test_files"
+              tests.mkdir(parents=True)
+              (tests/"sample.dcm").write_bytes(b"skip")
               for ext in ("dicom","diconde","jpg","tiff","png","dcm.tmp","xlsx"):
                   (sub/("skip."+ext)).write_bytes(b"skip")
               with tempfile.TemporaryDirectory() as second:
@@ -287,6 +290,12 @@ jobs:
               row[5], row[7], row[8], row[9] = "L01", "ETTS", "IIIB", "F04"
               row[13], row[14], row[17] = 273, 3.4, "\u0420\u0435\u043c\u043e\u043d\u0442"
               row[18], row[20] = "TPI-\u0420\u041a-700001", "(40-55)Da>"
+              row[1:4] = ["Company","19.12.2026","D01"]
+              row[11:13] = [273,3.4]
+              row[15:17] = ["type","method"]
+              row[21] = 21
+              row += [""]*(32-len(row))
+              row[31] = chr(0x41f)
               book.active.append(row)
               xlsx = root / "journal.xlsx"
               book.save(xlsx)
@@ -303,6 +312,11 @@ jobs:
                   assert selected()["candidate_count"] == 1
                   assert Path(selected()["linked_path"]).samefile(path)
                   assert selected()["manual_stamp"] is None
+                  import MacroRK
+                  with patch.object(MacroRK,"show") as launch:
+                      archive.run_rk()
+                      transfer=MacroRK.prepare(launch.call_args.args[1])
+                      assert transfer[31]==chr(0x41f) and transfer[20]==row[20]
                   with confirm():
                       archive.unlink()
                   rul.refresh_matches(window.archive_db,*args)
@@ -325,6 +339,9 @@ jobs:
               assert not errors, errors
               assert window.raw is not None, "Frame load timeout"
               np.testing.assert_array_equal(window.raw, expected[0])
+              with patch.object(MacroRK,"show") as launch:
+                  window.export_pdf()
+                  assert MacroRK.prepare(launch.call_args.args[1])==transfer
               window.on_selection("line", [10, 20, 90, 20])
               window.scale.setValue(0.125)
               assert window.view.measurement_scale == 0.125
@@ -518,7 +535,23 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              print("Atlas and collector checks passed.")
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION,MacroRK.VERSION}=={"1.5.4.8"}
+              first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
+              assert len(first["preview_sha256"])==64
+              thumb=log.parent/first["preview"]
+              thumb.write_bytes(b"broken")
+              again=Atlas.pack(root,items,True,True,stop,[])[1]
+              assert again["resumed"]==20 and thumb.stat().st_size>6,again
+              assert not list(log.parent.glob("*.progress.json"))
+              values = ["1","test","19.12.2026","D","L-F01","L","M","EE23","I","F01","33x4","33,42","4,55","33,42","4,55","joint","weld","ok","TPI-PK-9880","","1)Aa0,3<;;","2","","","",""]
+              record = dict(row_number=2,report=values[18],joint=values[9],original_row=json.dumps(values))
+              mapped = MacroRK.prepare(record)
+              assert mapped[11]==33.42 and mapped[21]==2 and mapped[20]==values[20]
+              dialog=MacroRK.Dialog(window,record,mapped)
+              dialog.show()
+              app.processEvents()
+              dialog.reject()
+              print("MacroRK data, Atlas and collector checks passed.")
               center.reject()
               print("AI center checks passed.")
               review.clear.click()
@@ -534,14 +567,25 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Optional local Excel template
+        shell: pwsh
+        run: |
+          if (Test-Path "RK.xlsm" -PathType Leaf) {
+            python -c "from pathlib import Path; import MacroRK; MacroRK.verify(Path('RK.xlsm'))"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            "RK_OPTION=--add-data RK.xlsm:." >> $env:GITHUB_ENV
+          } else {
+            "RK_OPTION=" >> $env:GITHUB_ENV
+          }
+
       - name: Build portable RedUsersLab
         shell: cmd
         run: >
           python -m PyInstaller --noconfirm --clean --onedir --windowed
-          --name RedUsersLab --contents-directory _internal
+          --name RedUsersLab --contents-directory _internal %RK_OPTION%
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=PySide6.QtSvg --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
@@ -562,7 +606,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.4.6 | Industrial Digital Radiography
+          RedUsersLab 1.5.4.8 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -581,6 +625,8 @@ jobs:
           Display filters may amplify noise and create halos. No AI detection.
           Ctrl+J opens the archive. XLSX import is read-only.
           Ctrl+Shift+J imports linked journal data into empty fields.
+          Ctrl+P runs the RK macro for the linked journal entry. Excel for Windows is required.
+          In Excel select Start!S2. Check both XLSB and PDF before use.
           Ctrl+M toggles measurement labels.
           The database is in local user data. Back up records separately.
           Image interpretation, calibration and measurements require independent validation.
@@ -601,7 +647,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.4.6-VISION-Windows-x64
+          name: RedUsersLab-1.5.4.8-VISION-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
