@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.1 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.4.5 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import hashlib
@@ -39,13 +39,15 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtWidgets import QMessageBox, QInputDialog
 import VisionPreview
+import AICenter
+from PySide6.QtCore import QTimer
 import WeldRegion
 import WeldTools
 import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.1"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.5"
 FILTERS = [
     "Без усиления",
     "Локальный контраст",
@@ -1212,7 +1214,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.4.1 · VISION · Industrial Digital Radiography"
+            "RedUsersLab 1.5.4.5 · VISION · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1432,7 +1434,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.1 VISION</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.5 VISION</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1709,6 +1711,13 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         proc.insertWidget(7, self.weld_note)
         self.setup_bands(proc)
         self.review = Review(self, head, icon)
+        self.ai_button = self.button("AI · Центр", self.open_ai)
+        self.ai_button.setToolTip("Статистика и выборки по архиву · Ctrl+Shift+A")
+        self.ai_button.setStyleSheet("color:#66e2c6;background:#173334;border:1px solid #296661")
+        head.insertWidget(head.indexOf(self.review.toggle)+1,self.ai_button)
+        ai_key = QShortcut(QKeySequence("Ctrl+Shift+A"), self)
+        ai_key.activated.connect(self.open_ai)
+        self.shortcuts.append(ai_key)
         self.options.layout().addWidget(
             self.button("Заменить контур по ROI", self.use_box)
         )
@@ -2053,9 +2062,49 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             background=True,
         )
 
+    def open_ai(self):
+        if not self.save_record():
+            return
+        dialog = AICenter.Center(self)
+        dialog.exec()
+        row = dialog.target
+        dialog.deleteLater()
+        if row:
+            self.open_ai_row(row)
+
+    def open_ai_row(self,row):
+        if self.review.active:
+            self.review.toggle.click()
+        token = self.file_token
+        self.add_files([row["path"]],True)
+        if self.file_token != token and self.stamp == row["stamp"]:
+            self.ai_pending = (self.file_token,row)
+
+    def focus_ai_row(self, token, frame_token, row):
+        if (token,frame_token) != (self.file_token,self.frame_token) or self.raw is None:
+            return
+        if row["exposure"] != self.index+1:
+            self.ai_pending = (token,row)
+            self.exposures.setCurrentRow(row["exposure"]-1)
+            return
+        if row["box"]:
+            self.review.toggle.setChecked(True)
+            self.review.mode.setCurrentIndex(FIELDS.index(row["mode"]) if row["mode"] in FIELDS else 0)
+            self.review.sync_keep(row["key"])
+            if self.review.idx >= 0 and self.review.items[self.review.idx][0] == row["key"]:
+                self.review.focus()
+            else:
+                self.statusBar().showMessage("Состав меток изменился. Обновите центр AI.")
+
     def update_source_info(self):
         super().update_source_info()
         self.search_weld()
+        pending = getattr(self,"ai_pending",None)
+        self.ai_pending = None
+        if pending and pending[0] == self.file_token:
+            token, row = pending
+            frame = self.frame_token
+            QTimer.singleShot(0,lambda:self.focus_ai_row(token,frame,row))
 
     def refresh_image(self):
         self.view.weld_hidden = self.space_held
@@ -2406,6 +2455,16 @@ def main():
             w = RedUsersLab153()
             w.show()
             app.processEvents()
+            import time
+            center = AICenter.Center(w)
+            center.show()
+            deadline = time.monotonic() + 10
+            while center.task and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            if center.task or not center.code.count():
+                raise RuntimeError("AI center smoke test failed")
+            center.reject()
             sample = np.arange(4096, dtype=np.uint16).reshape(64, 64)
             a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
             if b.shape != a.shape or b.dtype != np.uint8 or not w.close():
