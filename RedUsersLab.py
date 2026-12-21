@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.0 VISION. Archive extension for the unchanged 1.5.0 viewer."""
+"""RedUsersLab 1.5.4.6 VISION. Archive extension for the unchanged 1.5.0 viewer."""
 
 import sys, os, re, math, hashlib, json, sqlite3, threading, tempfile, queue
 from pathlib import Path
@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QLineEdit,
     QComboBox,
+    QListWidget,
+    QListWidgetItem,
     QTableWidget,
     QTableWidgetItem,
     QAbstractItemView,
@@ -30,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 import DefectVision as engine
 
-VERSION = engine.VERSION = "1.5.4.0"
+VERSION = engine.VERSION = "1.5.4.6"
 APP_NAME = "RedUsersLab"
 PAGE_SIZE = 200
 time_now = engine.now
@@ -148,12 +150,16 @@ def archive_metadata(db, f):
         with open(path, "rb") as src:
             header = src.read(min(frames[0]["offset"], 65536))
         # Explicit VR little endian, Acquisition Date (0008,0022).
-        values = re.findall(rb'\x08\x00\x22\x00DA[\x08\x0a]\x00([0-9]{8})', header)
+        values = re.findall(rb"\x08\x00\x22\x00DA[\x08\x0a]\x00([0-9]{8})", header)
         if len(values) == 1:
-            acquired = datetime.strptime(values[0].decode(), "%Y%m%d").strftime("%d.%m.%Y")
+            acquired = datetime.strptime(values[0].decode(), "%Y%m%d").strftime(
+                "%d.%m.%Y"
+            )
     engine.verify_source(path, stamp)
-    db.execute("INSERT OR REPLACE INTO archive_meta VALUES(?,?,?,?,?)",
-               (path, *stamp, len(frames), acquired))
+    db.execute(
+        "INSERT OR REPLACE INTO archive_meta VALUES(?,?,?,?,?)",
+        (path, *stamp, len(frames), acquired),
+    )
     return len(frames), acquired
 
 
@@ -180,7 +186,7 @@ def match_archive(db, progress, cancel):
     for i, f in enumerate(pairs):
         checkpoint(cancel)
         if not i % 25:
-            progress(i,len(pairs),"Сверка DCM и журнала")
+            progress(i, len(pairs), "Сверка DCM и журнала")
         why = ""
         if f["blocked"]:
             why = "Связь снята вручную"
@@ -188,7 +194,7 @@ def match_archive(db, progress, cancel):
             why = "Файл уже привязан вручную"
         else:
             try:
-                count, acquired = archive_metadata(db,f)
+                count, acquired = archive_metadata(db, f)
             except (sqlite3.Error, MemoryError):
                 raise
             except Exception as exc:
@@ -196,24 +202,28 @@ def match_archive(db, progress, cancel):
             else:
                 v = f["exposures"]
                 day = f["control_date"]
-                if v and (not v.isdecimal() or len(v)>6 or int(v)!=count):
+                if v and (not v.isdecimal() or len(v) > 6 or int(v) != count):
                     why = f"Экспозиции: журнал {v}, DCM {count}"
                 elif acquired and day and acquired != day:
                     why = f"Дата: журнал {day}, DCM {acquired}"
                 elif Path(f["name"]).stem.isdecimal() and not (acquired and day):
                     why = "Для числового имени нужна совпадающая дата"
         if why:
-            db.execute("INSERT INTO match_notes VALUES(?,?)",(f["id"],why))
+            db.execute("INSERT INTO match_notes VALUES(?,?)", (f["id"], why))
         else:
-            db.execute("INSERT INTO links VALUES(?,?,?,?,NULL)",
-                       (f["id"],f["path"],f["size"],f["mtime"]))
+            db.execute(
+                "INSERT INTO links VALUES(?,?,?,?,NULL)",
+                (f["id"], f["path"], f["size"], f["mtime"]),
+            )
             linked += 1
     checkpoint(cancel)
-    save_setting(db,"auto_match_v1","1")
-    return f"Автосвязей: {linked}. Без связи при совпадении номера: " + str(db.execute("""
+    save_setting(db, "auto_match_v1", "1")
+    return f"Автосвязей: {linked}. Без связи при совпадении номера: " + str(
+        db.execute("""
         SELECT count(*) FROM journal j WHERE report_key<>'' AND EXISTS
         (SELECT 1 FROM files f WHERE f.report_key=j.report_key)
-        AND NOT EXISTS(SELECT 1 FROM links l WHERE l.journal_id=j.id)""").fetchone()[0])
+        AND NOT EXISTS(SELECT 1 FROM links l WHERE l.journal_id=j.id)""").fetchone()[0]
+    )
 
 
 def refresh_matches(db_path, progress, cancel):
@@ -222,32 +232,202 @@ def refresh_matches(db_path, progress, cancel):
         return match_archive(db, progress, cancel)
 
 
-def scan_archive(db_path, folder, progress, cancel):
-    folder = Path(folder).resolve()
+def archive_roots(db):
+    value = read_setting(db, "archive_roots")
+    if value:
+        return json.loads(value)
+    old = read_setting(db, "archive_folder")
+    return [old] if old else []
+
+
+class FolderList(QListWidget):
+    def __init__(self):
+        super().__init__()
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DropOnly)
+
+    def append_paths(self, paths):
+        seen = {os.path.normcase(p) for p in self.values()}
+        for p in paths:
+            p = os.path.abspath(p)
+            key = os.path.normcase(p)
+            if key not in seen:
+                self.addItem(p)
+                self.item(self.count() - 1).setToolTip(p)
+                seen.add(key)
+
+    def values(self):
+        return [self.item(i).text() for i in range(self.count())]
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        self.append_paths(
+            u.toLocalFile()
+            for u in event.mimeData().urls()
+            if u.isLocalFile() and os.path.isdir(u.toLocalFile())
+        )
+        event.acceptProposedAction()
+
+
+class FolderDialog(QDialog):
+    def __init__(self, parent, roots, title, action, archive=False):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(685, 385)
+        layout = QVBoxLayout(self)
+        heading = QLabel("Папки DCM    /    Включая все вложенные папки")
+        heading.setStyleSheet("font-size:17px;font-weight:bold;color:#63e2c6")
+        layout.addWidget(heading)
+        layout.addWidget(
+            QLabel(
+                "Перетащите папки из Проводника или добавляйте их по одной. Только .dcm в любом регистре."
+            )
+        )
+        self.paths = FolderList()
+        self.paths.append_paths(roots)
+        layout.addWidget(self.paths)
+        if archive:
+            hint = QLabel(
+                "Индекс будет обновлён по этому списку. Связи с отсутствующими и изменёнными файлами будут удалены. Исходные DCM и карточки сохранятся."
+            )
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        for text, callback in [
+            ("+ Добавить папку", self.pick),
+            ("Убрать", self.remove),
+            ("Очистить список", self.paths.clear),
+            ("Отмена", self.reject),
+            (action, self.accept),
+        ]:
+            b = QPushButton(text)
+            b.setAutoDefault(False)
+            b.clicked.connect(callback)
+            if text == action:
+                b.setStyleSheet("background:#176859;color:white;font-weight:bold")
+            row.addWidget(b)
+        row.insertStretch(3, 1)
+
+    def pick(self):
+        roots = self.paths.values()
+        p = QFileDialog.getExistingDirectory(
+            self, "Добавить папку DCM", os.path.dirname(roots[-1]) if roots else ""
+        )
+        if p:
+            self.paths.append_paths([p])
+
+    def remove(self):
+        for i in sorted(
+            (idx.row() for idx in self.paths.selectedIndexes()), reverse=True
+        ):
+            self.paths.takeItem(i)
+
+    def accept(self):
+        if self.paths.count():
+            super().accept()
+        else:
+            QMessageBox.information(self, APP_NAME, "Добавьте хотя бы одну папку.")
+
+
+def choose_roots(parent, roots, title, action, archive=False):
+    d = FolderDialog(parent, roots, title, action, archive)
+    result = d.paths.values() if d.exec() else []
+    d.deleteLater()
+    return result
+
+
+def discover_dcm(folders, progress=None, cancel=None, strict=True):
+    """Return canonical roots, file stamps and skip count. No pixel decoding."""
+    if isinstance(folders, (str, os.PathLike)):
+        folders = [folders]
+    roots = {}
+    seen = set()
     records = {}
     skipped = 0
-    for p in folder.iterdir():
+    for folder in folders:
         checkpoint(cancel)
-        if p.suffix.lower() not in engine.DCM_FORMATS:
+        root = str(Path(folder).resolve(strict=True))
+        if not os.path.isdir(root):
+            raise NotADirectoryError(root)
+        roots[os.path.normcase(root)] = root
+    if not roots:
+        raise ValueError("Не выбраны папки")
+    pending = list(roots.values())
+    while pending:
+        checkpoint(cancel)
+        folder = pending.pop()
+        key = os.path.normcase(folder)
+        if key in seen:
             continue
+        seen.add(key)
+        if progress and (len(seen) == 1 or len(seen) % 100 == 0):
+            progress(0, 0, f"Папок: {len(seen)} · DCM: {len(records)}")
         try:
-            size, stamp = file_signature(p)
-            if not p.is_file() or not size or p.is_symlink():
-                skipped += 1
-                continue
-            key = normalized_path(p)
-            records[key] = (
-                key,
-                p.name,
-                file_report_key(p.stem),
-                size,
-                stamp,
-                normalize_text(p.name),
-            )
-            if len(records) % 100 == 0:
-                progress(len(records), 0, f"Найдено DCM: {len(records)}")
+            with os.scandir(folder) as entries:
+                for e in entries:
+                    checkpoint(cancel)
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if e.is_symlink() or (
+                                os.name == "nt"
+                                and e.stat(follow_symlinks=False).st_file_attributes
+                                & 0x400
+                            ):
+                                continue
+                            pending.append(e.path)
+                            continue
+                        if not e.name.lower().endswith(".dcm") or len(e.name) <= 4:
+                            continue
+                        if not e.is_file(follow_symlinks=False) or e.is_symlink():
+                            skipped += 1
+                            continue
+                        st = e.stat(follow_symlinks=False)
+                        if st.st_size <= 0 or (
+                            os.name == "nt" and st.st_file_attributes & 0x400
+                        ):
+                            skipped += 1
+                            continue
+                        records[e.path] = (st.st_size, st.st_mtime_ns)
+                        if progress and len(records) % 500 == 0:
+                            progress(0, 0, f"Папок: {len(seen)} · DCM: {len(records)}")
+                    except OSError:
+                        if strict:
+                            raise
+                        skipped += 1
         except OSError:
+            if strict:
+                raise
             skipped += 1
+    checkpoint(cancel)
+    return list(roots.values()), records, skipped
+
+
+def scan_archive(db_path, folder, progress, cancel):
+    try:
+        roots, files, skipped = discover_dcm(folder, progress, cancel)
+    except OSError as exc:
+        raise ValueError(f"Ошибка доступа. Прежний индекс сохранён.\n{exc}") from exc
+    records = {}
+    for path, (size, stamp) in files.items():
+        checkpoint(cancel)
+        key = os.path.normcase(path)
+        name = os.path.basename(path)
+        records[key] = (
+            key,
+            name,
+            file_report_key(name[:-4]),
+            size,
+            stamp,
+            normalize_text(name),
+        )
     if not records:
         raise ValueError("Нет доступных DCM. Индекс сохранён.")
     with closing(database_connect(db_path)) as db, db:
@@ -263,7 +443,8 @@ def scan_archive(db_path, folder, progress, cancel):
   (SELECT 1 FROM files f WHERE f.path=links.path AND f.size=links.size AND f.mtime=links.mtime)"""
         )
         summary = match_archive(db, progress, cancel)
-        save_setting(db, "archive_folder", folder)
+        save_setting(db, "archive_folder", roots[0])
+        save_setting(db, "archive_roots", json.dumps(roots, ensure_ascii=False))
         save_setting(db, "archive_updated", time_now())
         checkpoint(cancel)
     return f"В индексе {len(rows)} DCM. Пропущено {skipped}. {summary}"
@@ -324,9 +505,13 @@ def import_excel(db_path, path, sheet, progress, cancel):
     if path.suffix.lower() != ".xlsx":
         raise ValueError("Выберите XLSX")
     stamp = file_signature(path)
-    with closing(
-        load_workbook(path, read_only=True, data_only=True, keep_links=False)
-    ) as book, closing(database_connect(db_path)) as db, db:
+    with (
+        closing(
+            load_workbook(path, read_only=True, data_only=True, keep_links=False)
+        ) as book,
+        closing(database_connect(db_path)) as db,
+        db,
+    ):
         ws = book[sheet]
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM journal")
@@ -510,7 +695,9 @@ class ArchiveDialog(QDialog):
         b = bar()
         self.scan = button(b, "Сканировать DCM", self.choose_archive)
         self.excel = button(b, "Импорт XLSX", self.choose_excel)
-        self.rematch = button(b, "Сверить связи", lambda: self.start(refresh_matches,self.db_path))
+        self.rematch = button(
+            b, "Сверить связи", lambda: self.start(refresh_matches, self.db_path)
+        )
         self.export = button(b, "Экспорт XLSX", self.export_excel)
         self.stop = button(b, "Остановить", self.cancel.set)
         self.stats_label = QLabel()
@@ -592,13 +779,19 @@ class ArchiveDialog(QDialog):
         ]
         self.progress = QProgressBar()
         layout.addWidget(self.progress)
-        self.status = QLabel("Автосвязь по номеру. Маркировку стыка на снимке программа не читает.")
+        self.status = QLabel(
+            "Автосвязь по номеру. Маркировку стыка на снимке программа не читает."
+        )
         layout.addWidget(self.status)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(120)
         self.refresh_all()
-        if not read_setting(self.db,"auto_match_v1") and read_setting(self.db,"excel_path") and read_setting(self.db,"archive_folder"):
+        if (
+            not read_setting(self.db, "auto_match_v1")
+            and read_setting(self.db, "excel_path")
+            and read_setting(self.db, "archive_folder")
+        ):
             self.start(refresh_matches, self.db_path)
 
     def guard(self, fn):
@@ -608,16 +801,11 @@ class ArchiveDialog(QDialog):
             QMessageBox.critical(self, APP_NAME, str(exc))
 
     def choose_archive(self):
-        old = read_setting(self.db, "archive_folder")
-        folder = QFileDialog.getExistingDirectory(self, "Папка DCM", old)
-        if folder and (
-            not old
-            or ask(
-                self,
-                "Обновить индекс? Связи с отсутствующими и изменёнными файлами будут удалены.",
-            )
-        ):
-            self.start(scan_archive, self.db_path, folder)
+        roots = choose_roots(
+            self, archive_roots(self.db), "Архив РК · Папки DCM", "Сканировать", True
+        )
+        if roots:
+            self.start(scan_archive, self.db_path, roots)
 
     def choose_excel(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -707,9 +895,15 @@ class ArchiveDialog(QDialog):
 
     def refresh_all(self):
         self.stats_label.setText(stats(self.db))
+        roots = archive_roots(self.db)
+        self.sources.setToolTip("\n".join(map(str,roots)))
         self.sources.setText(
             "Архив: "
-            + read_setting(self.db, "archive_folder", "—")
+            + (
+                f"Папок: {len(roots)} · включая подпапки"
+                if len(roots) > 1
+                else read_setting(self.db, "archive_folder", "—")
+            )
             + "\nЖурнал: "
             + read_setting(self.db, "excel_path", "—")
             + "   "
@@ -801,7 +995,9 @@ class ArchiveDialog(QDialog):
                     if r["journal_count"] > 1 and not r["linked_path"]:
                         status = "Повтор №"
                     if r["note"] and not r["linked_path"]:
-                        status = "Снята" if r["note"]=="Связь снята вручную" else "Сверить"
+                        status = (
+                            "Снята" if r["note"] == "Связь снята вручную" else "Сверить"
+                        )
                     values = [
                         r[k]
                         for k in "row_number report control_date line joint dimension welder category result".split()
@@ -810,7 +1006,11 @@ class ArchiveDialog(QDialog):
                     values = [
                         r["name"],
                         f'{r["size"]/1048576:.2f}',
-                        ("Вручную" if r["manual_stamp"] else "Авто") if r["journal_id"] else "Нет",
+                        (
+                            ("Вручную" if r["manual_stamp"] else "Авто")
+                            if r["journal_id"]
+                            else "Нет"
+                        ),
                         r["path"],
                     ]
                 for col, val in enumerate(values):
@@ -873,7 +1073,7 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
                 self,
                 "Выберите DCM",
                 read_setting(self.db, "archive_folder"),
-                "DCM (*.dcm *.DCM *.dicom *.diconde)",
+                "DCM (*.dcm *.dcM *.dCm *.dCM *.Dcm *.DcM *.DCm *.DCM)",
             )
             if not path:
                 return
@@ -939,7 +1139,9 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
                 (f["path"], r["id"]),
             ).fetchone():
                 raise ValueError("Файл уже связан с другой строкой.")
-            self.db.execute("DELETE FROM auto_block WHERE report_key=?", (r["report_key"],))
+            self.db.execute(
+                "DELETE FROM auto_block WHERE report_key=?", (r["report_key"],)
+            )
             self.db.execute("DELETE FROM match_notes WHERE journal_id=?", (r["id"],))
             self.db.execute("DELETE FROM links WHERE journal_id=?", (r["id"],))
             self.db.execute(
@@ -950,16 +1152,29 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
 
     def unlink(self):
         r = self.selected()
-        if r["linked_path"] and ask(self, "Удалить связь с " + r["linked_path"] + "? Автосвязь для этого номера отключится до ручной привязки."):
+        if r["linked_path"] and ask(
+            self,
+            "Удалить связь с "
+            + r["linked_path"]
+            + "? Автосвязь для этого номера отключится до ручной привязки.",
+        ):
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 self.db.execute(
                     "DELETE FROM links WHERE journal_id=? AND path=?",
                     (r["id"], r["linked_path"]),
                 )
-                if self.db.execute("SELECT changes()").fetchone()[0] and r["report_key"]:
-                    self.db.execute("INSERT OR IGNORE INTO auto_block VALUES(?)",(r["report_key"],))
-                    self.db.execute("INSERT OR REPLACE INTO match_notes VALUES(?,?)",(r["id"],"Связь снята вручную"))
+                if (
+                    self.db.execute("SELECT changes()").fetchone()[0]
+                    and r["report_key"]
+                ):
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO auto_block VALUES(?)", (r["report_key"],)
+                    )
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO match_notes VALUES(?,?)",
+                        (r["id"], "Связь снята вручную"),
+                    )
             self.refresh_all()
 
     def open_selected(self):
@@ -1035,6 +1250,157 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
 
 
 class RedUsersLab151(engine.RedUsersLab):
+    def open_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Открыть DCM",
+            "",
+            "DCM (*.dcm *.dcM *.dCm *.dCM *.Dcm *.DcM *.DCm *.DCM)",
+        )
+        if paths:
+            self.add_files(paths, True)
+
+    def add_files(self, paths, select=False):
+        return super().add_files(
+            (p for p in paths if str(p).lower().endswith(".dcm")), select
+        )
+
+    def append_batch(self, paths, select, valid):
+        # Paths from discover_dcm are already absolute and never cross symlinks.
+        iterator = iter(paths)
+
+        def chunk():
+            nonlocal select
+            if not valid() or not self.poll_timer.isActive():
+                return
+            first = None
+            self.files.setUpdatesEnabled(False)
+            try:
+                for _ in range(150):
+                    path = next(iterator, None)
+                    if path is None:
+                        break
+                    key = os.path.normcase(path)
+                    item = self.known_files.get(key)
+                    if item is None:
+                        item = QListWidgetItem(os.path.basename(path))
+                        item.setData(Qt.ItemDataRole.UserRole, path)
+                        item.setToolTip(path)
+                        self.files.addItem(item)
+                        self.known_files[key] = item
+                    if first is None:
+                        first = item
+            finally:
+                self.files.setUpdatesEnabled(True)
+            if first is not None and (select or self.files.currentRow() < 0):
+                select = False
+                self.files.setCurrentItem(first)
+            if path is not None:
+                QTimer.singleShot(10, self, chunk)
+
+        chunk()
+
+    def open_folder(self):
+        roots = choose_roots(
+            self, getattr(self, "viewer_roots", []), "Открыть папки DCM", "Открыть"
+        )
+        if not roots:
+            return
+        self.viewer_roots = roots
+        if hasattr(self, "folder_cancel"):
+            self.folder_cancel.set()
+        stop = self.folder_cancel = threading.Event()
+        self.statusBar().showMessage("Поиск DCM во вложенных папках…")
+
+        def found(result):
+            if stop.is_set():
+                return
+            _, paths, skipped = result
+            self.statusBar().showMessage(
+                f"Найдено DCM: {len(paths)}. Пропущено: {skipped}."
+            )
+            self.append_batch(
+                sorted(paths, key=str.casefold), True, lambda: not stop.is_set()
+            )
+
+        self.submit(
+            discover_dcm,
+            (roots, None, stop, False),
+            found,
+            lambda msg: None if stop.is_set() else self.error(msg),
+            background=True,
+        )
+
+    def start_watch(self):
+        roots = choose_roots(
+            self, getattr(self, "last_watch", []), "Автоимпорт DCM", "Запустить"
+        )
+        if not roots:
+            return
+        self.stop_watch()
+        self.last_watch = roots
+        self.watch_dir = tuple(roots)
+        self.watch_stop = threading.Event()
+        self.watch_states.clear()
+        self.watch_imported.clear()
+        self.watch_busy = False
+        self.watch_status.setText(f"Автоимпорт DCM · папок {len(roots)}")
+        self.watch_status.setToolTip("\n".join(map(str,roots)))
+        self.watch_status.setStyleSheet("color:#4ade80")
+        self.check_folder()
+
+    def stop_watch(self):
+        if hasattr(self, "watch_stop"):
+            self.watch_stop.set()
+        self.watch_timer.stop()
+        super().stop_watch()
+
+    def check_folder(self):
+        if not self.watch_dir or self.watch_busy:
+            return
+        self.watch_timer.stop()
+        self.watch_busy = True
+        stop = self.watch_stop
+
+        def again(delay):
+            if not stop.is_set():
+                self.watch_busy = False
+                self.watch_timer.start(delay)
+
+        def found(result):
+            if stop.is_set():
+                return
+            _, paths, skipped = result
+            stable = {p: s for p, s in paths.items() if self.watch_states.get(p) == s}
+            added = [p for p, s in stable.items() if self.watch_imported.get(p) != s]
+            self.watch_states = paths
+            self.watch_imported = stable
+            if added:
+                self.append_batch(added, False, lambda: not stop.is_set())
+            if skipped:
+                self.statusBar().showMessage(f"Автоимпорт DCM · пропущено {skipped}")
+            again(3000 if len(stable) < len(paths) or len(paths) < 1000 else 30000)
+
+        def failed(message):
+            if not stop.is_set():
+                self.statusBar().showMessage("Автоимпорт DCM · " + message)
+                again(30000)
+
+        self.submit(
+            discover_dcm,
+            (self.watch_dir, None, stop, False),
+            found,
+            failed,
+            background=True,
+        )
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        if event.isAccepted():
+            for name in ("watch_stop", "folder_cancel"):
+                if hasattr(self, name):
+                    getattr(self, name).set()
+
     def __init__(self):
         super().__init__()
         self.archive_db = self.data_dir.parent / "Archive" / "RedUsersLab.sqlite3"
@@ -1095,9 +1461,7 @@ class RedUsersLab151(engine.RedUsersLab):
                 (normalized_path(self.path), *self.stamp),
             ).fetchone()
             if not row:
-                raise ValueError(
-                    "Нет связи. Проверьте соответствие в архиве (Ctrl+J)."
-                )
+                raise ValueError("Нет связи. Проверьте соответствие в архиве (Ctrl+J).")
             return dict(row)
 
     def show_current_link(self):
@@ -1105,12 +1469,14 @@ class RedUsersLab151(engine.RedUsersLab):
             r = self.get_current_journal_link()
             box = QMessageBox(self)
             box.setTextFormat(Qt.TextFormat.PlainText)
-            box.setText(f"""Заключение {r['report']} от {r['control_date']}
+            box.setText(
+                f"""Заключение {r['report']} от {r['control_date']}
 Линия {r['line']}    Стык {r['joint']}
 Размер {r['dimension']}    Категория {r['category']}
 Клеймо {r['welder']}    Результат {r['result']}
 U: {r['defects']}
-{('Подтверждено ' + r['confirmed_at']) if r['confirmed_at'] else 'Автосвязь по номеру. Сверьте маркировку.'}""")
+{('Подтверждено ' + r['confirmed_at']) if r['confirmed_at'] else 'Автосвязь по номеру. Сверьте маркировку.'}"""
+            )
             box.exec()
         except Exception as exc:
             self.error(exc)
@@ -1196,9 +1562,10 @@ U: {r['defects']}
                 raise ValueError("Требуется расширение .sqlite3")
             path.touch(exist_ok=False)
             try:
-                with closing(database_connect(self.archive_db)) as source, closing(
-                    sqlite3.connect(path)
-                ) as dest:
+                with (
+                    closing(database_connect(self.archive_db)) as source,
+                    closing(sqlite3.connect(path)) as dest,
+                ):
                     source.backup(dest)
             except Exception:
                 path.unlink(missing_ok=True)
