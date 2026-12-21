@@ -341,24 +341,85 @@ def put(form, addr, value):
         raise ValueError(f"Excel изменил значение в {addr}.")
 
 
-def export_one(excel, template_sheet, plan, root, stem):
+def build_blank(source, target):
+    """RK3. Repackage the verified form with its artwork, without Excel Sheet.Copy."""
+    from zipfile import ZipFile, ZIP_DEFLATED
+    from xml.dom.minidom import parseString
+
+    verify(source)
+    parts = {
+        "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels",
+        "xl/worksheets/sheet2.xml", "xl/worksheets/_rels/sheet2.xml.rels",
+        "xl/styles.xml", "xl/theme/theme1.xml", "xl/sharedStrings.xml",
+        "xl/drawings/drawing2.xml", "xl/drawings/vmlDrawing2.vml",
+        "xl/drawings/_rels/drawing2.xml.rels", "xl/media/image1.png",
+        "xl/printerSettings/printerSettings2.bin",
+        *(f"xl/ctrlProps/ctrlProp{i}.xml" for i in range(2, 10)),
+    }
+    with ZipFile(source) as src:
+        data = {p: src.read(p) for p in parts}
+        types = parseString(src.read("[Content_Types].xml"))
+    for entry in list(types.getElementsByTagName("Override")):
+        name = entry.getAttribute("PartName").lstrip("/")
+        if name not in parts:
+            entry.parentNode.removeChild(entry)
+        elif name == "xl/workbook.xml":
+            entry.setAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
+    data["[Content_Types].xml"] = types.toxml(encoding="utf-8")
+    for path in ("_rels/.rels", "xl/_rels/workbook.xml.rels"):
+        rels = parseString(data[path])
+        for rel in list(rels.getElementsByTagName("Relationship")):
+            dest = rel.getAttribute("Target")
+            if (dest if path == "_rels/.rels" else "xl/" + dest) not in parts:
+                rel.parentNode.removeChild(rel)
+        data[path] = rels.toxml(encoding="utf-8")
+
+    data["xl/workbook.xml"] = (
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<bookViews><workbookView activeTab="0"/></bookViews>'
+        '<sheets><sheet name="Образец РК" sheetId="9" r:id="rId2"/></sheets>'
+        '<definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">'
+        "'Образец РК'!$A$1:$S$42</definedName></definedNames></workbook>"
+    ).encode("utf-8")
+
+    # Preserve Excel extension namespaces, including controls and rich text.
+    sheet = parseString(data["xl/worksheets/sheet2.xml"])
+    sheet.getElementsByTagName("sheetPr")[0].removeAttribute("codeName")
+    sheet.getElementsByTagName("sheetView")[0].setAttribute("tabSelected", "1")
+    strings = parseString(data["xl/sharedStrings.xml"])
+    items = list(strings.getElementsByTagName("si"))
+    refs = [cell.getElementsByTagName("v")[0].firstChild
+            for cell in sheet.getElementsByTagName("c") if cell.getAttribute("t") == "s"]
+    used = sorted({int(node.data) for node in refs})
+    remap = {old: str(i) for i, old in enumerate(used)}
+    for node in refs:
+        node.data = remap[int(node.data)]
+    for i, item in enumerate(items):
+        if i not in remap:
+            strings.documentElement.removeChild(item)
+    strings.documentElement.setAttribute("count", str(len(refs)))
+    strings.documentElement.setAttribute("uniqueCount", str(len(used)))
+    data["xl/sharedStrings.xml"] = strings.toxml(encoding="utf-8")
+    data["xl/worksheets/sheet2.xml"] = sheet.toxml(encoding="utf-8")
+    with ZipFile(target, "x", ZIP_DEFLATED) as out:
+        for path, content in data.items():
+            out.writestr(path, content)
+
+
+def export_one(excel, blank_path, plan, root, stem):
     fields, detail, n, split = plan
-    # xlWBATWorksheet creates a new, explicit one-sheet workbook.
-    result = excel.Workbooks.Add(-4167)
-    stage = "Копирование листа «Образец РК»"
+    result = None
+    stage = "Открытие однолистового бланка RK3"
     try:
-        blank = result.Worksheets(1)
-        template_sheet.Copy(blank)  # Before, even if Excel has a different active window
-        if result.Sheets.Count != 2 or result.Worksheets.Count != 2:
-            raise RuntimeError(f"После копирования листов {result.Sheets.Count}, ожидалось 2")
-        form = result.Worksheets(1)
-        if form.Name != template_sheet.Name or result.Worksheets(2).Name != blank.Name:
-            raise RuntimeError("Не совпадает имя или порядок листов в новой книге")
-        stage = "Подготовка бланка"
-        form.Visible = -1
-        blank.Delete()
-        if result.Sheets.Count != 1 or result.Worksheets(1).Name != template_sheet.Name:
-            raise RuntimeError("Не удалось оставить только бланк РК")
+        result = excel.Workbooks.Open(
+            str(blank_path), UpdateLinks=0, ReadOnly=True, AddToMru=False
+        )
+        if result.Sheets.Count != 1 or result.Worksheets.Count != 1:
+            raise RuntimeError("Ожидался один лист с бланком")
+        form = result.Worksheets("Образец РК")
+        if result.HasVBProject or result.LinkSources(1):
+            raise RuntimeError("В бланке остались макросы или внешние связи")
         form.Name = "заключение РК"
         stage = "Заполнение бланка"
         for addr, value in fields.items():
@@ -377,9 +438,7 @@ def export_one(excel, template_sheet, plan, root, stem):
         for i in range(21, 21 + n):
             if detail["M" + str(i)] != "Дефектов не обнаружено":
                 form.Range(f"M{i}").EntireRow.AutoFit()
-        form.PageSetup.PrintArea = "$A$1:$S$" + str(40 + n)
-        for link in result.LinkSources(1) or ():
-            result.BreakLink(link, 1)
+        form.PageSetup.PrintArea = "$A$1:$S$" + str(40 + max(2, n))
         form.Calculate()
         xlsb = root / (stem + ".xlsb")
         pdf = root / (stem + ".pdf")
@@ -392,8 +451,9 @@ def export_one(excel, template_sheet, plan, root, stem):
     except Exception as exc:
         raise RuntimeError(f"{stage} — {exc}") from exc
     finally:
-        with suppress(Exception):
-            result.Close(False)
+        if result is not None:
+            with suppress(Exception):
+                result.Close(False)
     return xlsb, pdf
 
 
@@ -405,27 +465,25 @@ def generate_many(src, folder, rows, progress=None):
 
     with tempfile.TemporaryDirectory(prefix="RUL_RK_") as tmp:
         pythoncom.CoInitialize()
-        excel = book = sheet = None
+        excel = None
         try:
             root = Path(tmp)
             file = root / "RK.xlsm"
             copy_checked(src, file)
+            blank = root / "FormRK.xlsx"
+            build_blank(file, blank)
             excel = DispatchEx("Excel.Application")
             excel.AutomationSecurity = 3
             excel.Visible = False
             excel.DisplayAlerts = False
             excel.EnableEvents = False
             excel.AskToUpdateLinks = False
-            book = excel.Workbooks.Open(
-                str(file), UpdateLinks=0, ReadOnly=True, AddToMru=False
-            )
-            sheet = book.Worksheets("Образец РК")
             prefix = rows[0][18].replace("/", "-") if len(rows) == 1 else "RK"
             dest = Path(tempfile.mkdtemp(prefix=prefix + "_", dir=folder))
             for i, (c, plan) in enumerate(zip(rows, plans)):
                 stem = c[18].replace("/", "-")
                 try:
-                    files = export_one(excel, sheet, plan, root, stem)
+                    files = export_one(excel, blank, plan, root, stem)
                     for f in files:
                         with (dest / f.name).open("xb") as target:
                             target.write(f.read_bytes())
@@ -438,7 +496,7 @@ def generate_many(src, folder, rows, progress=None):
                     import traceback
                     with suppress(OSError):
                         (dest / "RK-error.txt").write_text(
-                            f"{stem} · {i}/{len(rows)}\n" + traceback.format_exc(),
+                            f"RK3 · {stem} · {i}/{len(rows)}\n" + traceback.format_exc(),
                             encoding="utf-8-sig",
                         )
                     raise RuntimeError(
@@ -446,20 +504,17 @@ def generate_many(src, folder, rows, progress=None):
                     ) from exc
             return dest
         finally:
-            if book is not None:
-                with suppress(Exception):
-                    book.Close(False)
             if excel is not None:
                 with suppress(Exception):
                     excel.Quit()
-            sheet = book = excel = None
+            excel = None
             pythoncom.CoUninitialize()
 
 
 class Dialog(QDialog):
     def __init__(self, parent, row, c):
         super().__init__(parent)
-        self.setWindowTitle("RedUsersLab   /   Макрос РК")
+        self.setWindowTitle("RedUsersLab   /   Макрос РК · RK3")
         self.setMinimumWidth(550)
         self.job = None
         self.c = c
@@ -551,7 +606,7 @@ class Dialog(QDialog):
         line(
             "Excel работает в фоне. Проверьте техкарту, условия контроля, распределение индикаций, решение и реквизиты до подписания."
         )
-        self.info = line("Для экспорта требуется настольный Microsoft Excel.")
+        self.info = line("RK3 · Для экспорта требуется настольный Microsoft Excel.")
         self.pick = QPushButton("Изменить папку сохранения")
         self.pick.clicked.connect(self.pick_folder)
         self.layout_main.addWidget(self.pick)
