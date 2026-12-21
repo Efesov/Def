@@ -1443,7 +1443,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.8 VISION</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.8 VISION · RK2</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -2454,12 +2454,24 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
                 )
 
 
+def install_icon(app):
+    from PySide6.QtGui import QIcon
+    path = Path(__file__).resolve().with_name("RedUsersLab.ico")
+    icon = QIcon(str(path))
+    if icon.pixmap(32, 32).isNull():
+        return False
+    app.setWindowIcon(icon)
+    return True
+
+
 def main():
     if "--smoke-test" in sys.argv:
         import tempfile, os
         with tempfile.TemporaryDirectory() as folder:
             os.environ["QT_QPA_PLATFORM"] = "offscreen"
             app = QApplication([])
+            if not install_icon(app):
+                raise RuntimeError("RedUsersLab.ico failed to load")
             app.setApplicationName("VisionSmoke_" + Path(folder).name)
             app.setOrganizationName("RedUsersLabTests")
             w = RedUsersLab153()
@@ -2484,7 +2496,11 @@ def main():
             if b.shape != a.shape or b.dtype != np.uint8 or not w.close():
                 raise RuntimeError("VISION smoke test failed")
         return
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RedUsersLab.Vision")
     app = QApplication(sys.argv)
+    install_icon(app)
     app.setApplicationName("RedUsersLab152Preview")
     app.setOrganizationName("DefectVisionNDT")
     app.setApplicationDisplayName("RedUsersLab")
