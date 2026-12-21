@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.4.0 VISION Windows x64
+name: Build RedUsersLab 1.5.4.1 VISION Windows x64
 on:
   workflow_dispatch:
   push:
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview; assert GVTools.VERSION == '1.5.4.0' and hasattr(GVTools, 'Review')"
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview; assert GVTools.VERSION == '1.5.4.1' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -460,6 +460,16 @@ jobs:
               assert gv.export_file(root/'reviews.json',window.path,window.stamp,frames,labels)==2
               review.clear.click()
               assert len(gv.manifest(window)[1])==1
+              review.mode.setCurrentIndex(0)
+              with patch.object(gv.QInputDialog,'getItem',return_value=(review.klass.itemText(1),True)):
+                  review.add_box.click()
+                  window.on_selection('roi',[5,8,12,16])
+              frames, labels = gv.manifest(window)
+              assert gv.review_counts(labels)['manual']==1
+              assert labels[-1]['bbox']==[5,8,12,16] and labels[-1]['class_code']=='Aa'
+              assert not review.reject.isEnabled()
+              review.clear.click()
+              assert gv.review_counts(gv.manifest(window)[1])['manual']==0
               review.toggle.click()
               print('Candidate review checks passed.')
               assert path.read_bytes() == original and xlsx.read_bytes() == before
@@ -499,7 +509,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.4.0 | Industrial Digital Radiography
+          RedUsersLab 1.5.4.1 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -537,7 +547,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.4.0-VISION-Windows-x64
+          name: RedUsersLab-1.5.4.1-VISION-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
