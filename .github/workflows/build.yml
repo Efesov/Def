@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.3.7 Fix 1 Windows x64
+name: Build RedUsersLab 1.5.4.0 VISION Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py", "VisionPreview.py") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py VisionPreview.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools; assert hasattr(GVTools, 'Review'), 'Update GVTools.py to 1.5.3.7 fix 1'"
+        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview; assert GVTools.VERSION == '1.5.4.0' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -283,6 +283,12 @@ jobs:
                   app.processEvents()
                   selected = archive.selected if hasattr(archive, "selected") else archive.selected_row
                   assert selected()["candidate_count"] == 1
+                  assert Path(selected()["linked_path"]).samefile(path)
+                  assert selected()["manual_stamp"] is None
+                  with confirm():
+                      archive.unlink()
+                  rul.refresh_matches(window.archive_db,*args)
+                  archive.refresh_all()
                   assert not selected()["linked_path"]
                   with confirm():
                       if hasattr(archive, "confirm_link"):
@@ -384,7 +390,7 @@ jobs:
               assert gv.contrast(a,(1,4,0))==(4,100)
               assert gv.contrast(a,(1,0,0))==(8,None)
               baseline = window.raw.copy()
-              for mode in (1,2,3,4,5):
+              for mode in (1,2,3,4,5,6):
                   window.filter_mode.setCurrentIndex(mode)
                   window.render_timer.stop()
                   window.render()
@@ -393,6 +399,25 @@ jobs:
                   assert window.processed.dtype==np.uint8
                   np.testing.assert_array_equal(window.raw,baseline)
                   np.testing.assert_array_equal(window.graph.data[3],values)
+              window.vision_button.click()
+              window.render_timer.stop()
+              window.render()
+              window.render_future.result(timeout=15)
+              window.poll_jobs()
+              assert window.filter_mode.currentIndex()==6 and window.strength.value()==65
+              base, tested = gv.VisionPreview.preview_pair(window.raw,window.frames[window.index]['photo'])
+              np.testing.assert_array_equal(window.processed,tested)
+              np.testing.assert_array_equal(gv.VisionPreview.vision_preview(window.raw,'MONOCHROME1',base,0),base)
+              for mm,ok in [(1.49,False),(1.5,True),(3.0,True),(3.01,False)]:
+                  assert gv.gap_value([0,0,1,0],mm)['within_range']==ok
+              assert gv.gap_value([0,0,1,0],0) is None
+              with patch.object(QMessageBox,"question",return_value=QMessageBox.StandardButton.Yes):
+                  window.gap_button.click()
+                  assert window.save_record()
+                  assert gv.manifest(window)[0][0]["manual_gap"]["mm"]==8
+                  window.gap_reset.click()
+                  assert "manual_gap" not in gv.manifest(window)[0][0]
+              assert window.journal_u.toPlainText()==row[20]
               prior = window.processed.copy()
               for active in (True,False):
                   window.quiet_button.click()
@@ -453,11 +478,18 @@ jobs:
           --name RedUsersLab --contents-directory _internal
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtSvg --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
           --copy-metadata pylibjpeg-openjpeg GVTools.py
+
+      - name: Test packaged application
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath ".\dist\RedUsersLab\RedUsersLab.exe" -ArgumentList "--smoke-test" -PassThru
+          if (!$proc.WaitForExit(90000)) { $proc.Kill(); throw "Startup timed out" }
+          if ($proc.ExitCode -ne 0) { throw "Startup failed with code $($proc.ExitCode)" }
 
       - name: Create portable folders
         shell: pwsh
@@ -467,7 +499,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.3.7 | Industrial Digital Radiography
+          RedUsersLab 1.5.4.0 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -480,10 +512,11 @@ jobs:
           Ctrl+Shift+W zooms to detected bands. F4 fits the entire frame.
           Ctrl+G opens raw GV profiles, A/B contrast and display filters.
           Ctrl+Shift+N toggles adaptive grain suppression per exposure.
+          Ctrl+Alt+V applies PRO + VISION at 65 percent. H uses a calibrated ruler.
           Ctrl+E toggles display enhancement. Verify with original (hold Space).
           Display filters may amplify noise and create halos. No AI detection.
           Ctrl+J opens the archive. XLSX import is read-only.
-          Ctrl+Shift+J imports confirmed journal data into empty fields.
+          Ctrl+Shift+J imports linked journal data into empty fields.
           Ctrl+M toggles measurement labels.
           The database is in local user data. Back up records separately.
           Image interpretation, calibration and measurements require independent validation.
@@ -504,7 +537,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.3.7-Fix1-Windows-x64
+          name: RedUsersLab-1.5.4.0-VISION-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
