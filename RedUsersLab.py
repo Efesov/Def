@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.1. Archive extension for the unchanged 1.5.0 viewer."""
+"""RedUsersLab 1.5.4.0 VISION. Archive extension for the unchanged 1.5.0 viewer."""
 
 import sys, os, re, math, hashlib, json, sqlite3, threading, tempfile, queue
 from pathlib import Path
@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 import DefectVision as engine
 
-VERSION = engine.VERSION = "1.5.1"
+VERSION = engine.VERSION = "1.5.4.0"
 APP_NAME = "RedUsersLab"
 PAGE_SIZE = 200
 time_now = engine.now
@@ -61,6 +61,13 @@ def report_key(x):
     text = normalize_text(x).translate(str.maketrans("ТПИРК–—", "TPIPK--"))
     m = re.fullmatch(r"TPI[-_]?PK[-_]?([0-9]+)", re.sub(r"\s+", "", text))
     return "TPI-PK-" + m[1] if m else ""
+
+
+def file_report_key(stem):
+    # Numeric stems also require an acquisition date match. Preserve leading zeros.
+    if re.fullmatch(r"[0-9]{4,}", stem):
+        return "TPI-PK-" + stem
+    return report_key(stem)
 
 
 def defect_summary(x):
@@ -98,6 +105,9 @@ def initialize_database(path):
   CREATE INDEX IF NOT EXISTS idx_journal_key ON journal(report_key);
   CREATE INDEX IF NOT EXISTS idx_journal_result ON journal(result_key);
   CREATE INDEX IF NOT EXISTS idx_number ON journal(row_number);
+  CREATE TABLE IF NOT EXISTS auto_block(report_key TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS match_notes(journal_id TEXT PRIMARY KEY,reason TEXT);
+  CREATE TABLE IF NOT EXISTS archive_meta(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,frames INTEGER,acquired TEXT);
   CREATE TABLE IF NOT EXISTS links(journal_id TEXT PRIMARY KEY,path TEXT NOT NULL UNIQUE,
   size INTEGER,mtime INTEGER,confirmed TEXT);
   """)
@@ -121,6 +131,97 @@ def checkpoint(cancel):
         raise OperationCancelled()
 
 
+def archive_metadata(db, f):
+    """Check acquisition date when available, without decoding pixels."""
+    stamp = (f["size"], f["mtime"])
+    path = f["path"]
+    engine.verify_source(path, stamp)
+    cached = db.execute(
+        "SELECT frames,acquired FROM archive_meta WHERE path=? AND size=? AND mtime=?",
+        (path, *stamp),
+    ).fetchone()
+    if cached:
+        return tuple(cached)
+    frames = engine.build_index(path, [])
+    acquired = ""
+    if frames[0]["kind"] == "dissoft":
+        with open(path, "rb") as src:
+            header = src.read(min(frames[0]["offset"], 65536))
+        # Explicit VR little endian, Acquisition Date (0008,0022).
+        values = re.findall(rb'\x08\x00\x22\x00DA[\x08\x0a]\x00([0-9]{8})', header)
+        if len(values) == 1:
+            acquired = datetime.strptime(values[0].decode(), "%Y%m%d").strftime("%d.%m.%Y")
+    engine.verify_source(path, stamp)
+    db.execute("INSERT OR REPLACE INTO archive_meta VALUES(?,?,?,?,?)",
+               (path, *stamp, len(frames), acquired))
+    return len(frames), acquired
+
+
+def match_archive(db, progress, cancel):
+    # NULL means computed link. Existing manual timestamps are preserved.
+    db.execute("DELETE FROM links WHERE confirmed IS NULL")
+    db.execute("DELETE FROM match_notes")
+    db.execute("DELETE FROM archive_meta WHERE path NOT IN (SELECT path FROM files)")
+    pairs = db.execute("""
+        WITH jkeys AS (SELECT report_key, count(*) n FROM journal
+                       WHERE report_key<>'' GROUP BY report_key),
+             fkeys AS (SELECT report_key, count(*) n FROM files
+                       WHERE report_key<>'' GROUP BY report_key)
+        SELECT j.id,j.report_key,j.exposures,j.control_date,f.path,f.size,f.mtime,f.name,
+               b.report_key blocked,l.path occupied
+        FROM journal j JOIN jkeys jk ON jk.report_key=j.report_key AND jk.n=1
+        JOIN fkeys fk ON fk.report_key=j.report_key AND fk.n=1
+        JOIN files f ON f.report_key=j.report_key
+        LEFT JOIN auto_block b ON b.report_key=j.report_key
+        LEFT JOIN links l ON l.path=f.path
+        WHERE NOT EXISTS (SELECT 1 FROM links m WHERE m.journal_id=j.id)
+    """).fetchall()
+    linked = 0
+    for i, f in enumerate(pairs):
+        checkpoint(cancel)
+        if not i % 25:
+            progress(i,len(pairs),"Сверка DCM и журнала")
+        why = ""
+        if f["blocked"]:
+            why = "Связь снята вручную"
+        elif f["occupied"]:
+            why = "Файл уже привязан вручную"
+        else:
+            try:
+                count, acquired = archive_metadata(db,f)
+            except (sqlite3.Error, MemoryError):
+                raise
+            except Exception as exc:
+                why = "Проверьте DCM: " + str(exc)[:120]
+            else:
+                v = f["exposures"]
+                day = f["control_date"]
+                if v and (not v.isdecimal() or len(v)>6 or int(v)!=count):
+                    why = f"Экспозиции: журнал {v}, DCM {count}"
+                elif acquired and day and acquired != day:
+                    why = f"Дата: журнал {day}, DCM {acquired}"
+                elif Path(f["name"]).stem.isdecimal() and not (acquired and day):
+                    why = "Для числового имени нужна совпадающая дата"
+        if why:
+            db.execute("INSERT INTO match_notes VALUES(?,?)",(f["id"],why))
+        else:
+            db.execute("INSERT INTO links VALUES(?,?,?,?,NULL)",
+                       (f["id"],f["path"],f["size"],f["mtime"]))
+            linked += 1
+    checkpoint(cancel)
+    save_setting(db,"auto_match_v1","1")
+    return f"Автосвязей: {linked}. Без связи при совпадении номера: " + str(db.execute("""
+        SELECT count(*) FROM journal j WHERE report_key<>'' AND EXISTS
+        (SELECT 1 FROM files f WHERE f.report_key=j.report_key)
+        AND NOT EXISTS(SELECT 1 FROM links l WHERE l.journal_id=j.id)""").fetchone()[0])
+
+
+def refresh_matches(db_path, progress, cancel):
+    with closing(database_connect(db_path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        return match_archive(db, progress, cancel)
+
+
 def scan_archive(db_path, folder, progress, cancel):
     folder = Path(folder).resolve()
     records = {}
@@ -138,7 +239,7 @@ def scan_archive(db_path, folder, progress, cancel):
             records[key] = (
                 key,
                 p.name,
-                report_key(p.stem),
+                file_report_key(p.stem),
                 size,
                 stamp,
                 normalize_text(p.name),
@@ -161,10 +262,11 @@ def scan_archive(db_path, folder, progress, cancel):
             """DELETE FROM links WHERE NOT EXISTS
   (SELECT 1 FROM files f WHERE f.path=links.path AND f.size=links.size AND f.mtime=links.mtime)"""
         )
+        summary = match_archive(db, progress, cancel)
         save_setting(db, "archive_folder", folder)
         save_setting(db, "archive_updated", time_now())
         checkpoint(cancel)
-    return f"В индексе {len(rows)} DCM. Пропущено {skipped}. Пиксели проверяются при открытии."
+    return f"В индексе {len(rows)} DCM. Пропущено {skipped}. {summary}"
 
 
 def workbook_sheets(path):
@@ -244,15 +346,16 @@ def import_excel(db_path, path, sheet, progress, cancel):
                 "В S нет номеров TPI-РК-… Проверьте лист и столбцы A–Z. Прежний журнал сохранён."
             )
         db.execute("DELETE FROM links WHERE journal_id NOT IN (SELECT id FROM journal)")
+        summary = match_archive(db, progress, cancel)
         save_setting(db, "excel_path", path)
         save_setting(db, "excel_sheet", sheet)
         save_setting(db, "excel_updated", time_now())
         engine.verify_source(path, stamp)
         checkpoint(cancel)
-    return f"Лист «{sheet}». Импортировано {count}, распознано номеров {recognized}. Для формул использованы сохранённые результаты."
+    return f"Лист «{sheet}». Импортировано {count}, распознано номеров {recognized}. {summary}"
 
 
-HEADERS = "№|Подрядчик|Дата контроля|№ чертежа|Сцепка|№ линии|Материал|Клеймо|Категория|№ стыка|Типоразмер|L|M|N|O|Тип соединения|Способ сварки|Результат|№ заключения|Статус|Обнаруженные дефекты|Количество|Примечание|Вид контроля|Плёнка / цифра|Реестр|Подтверждённый DCM".split(
+HEADERS = "№|Подрядчик|Дата контроля|№ чертежа|Сцепка|№ линии|Материал|Клеймо|Категория|№ стыка|Типоразмер|L|M|N|O|Тип соединения|Способ сварки|Результат|№ заключения|Статус|Обнаруженные дефекты|Количество|Примечание|Вид контроля|Плёнка / цифра|Реестр|Связанный DCM".split(
     "|"
 )
 
@@ -407,7 +510,7 @@ class ArchiveDialog(QDialog):
         b = bar()
         self.scan = button(b, "Сканировать DCM", self.choose_archive)
         self.excel = button(b, "Импорт XLSX", self.choose_excel)
-        button(b, "Обновить список", self.refresh_all)
+        self.rematch = button(b, "Сверить связи", lambda: self.start(refresh_matches,self.db_path))
         self.export = button(b, "Экспорт XLSX", self.export_excel)
         self.stop = button(b, "Остановить", self.cancel.set)
         self.stats_label = QLabel()
@@ -424,7 +527,7 @@ class ArchiveDialog(QDialog):
         self.search.setPlaceholderText("Заключение, линия, стык, клеймо, дефект…")
         b.addWidget(self.search, 1)
         self.mode = QComboBox()
-        self.mode.addItems(["Журнал Excel", "Все DCM", "DCM без подтверждения"])
+        self.mode.addItems(["Журнал Excel", "Все DCM", "DCM без связи"])
         self.result_filter = QComboBox()
         self.result_filter.addItems(
             [
@@ -434,12 +537,15 @@ class ArchiveDialog(QDialog):
                 "ДНО",
                 "Есть знак >",
                 "Есть знак <",
-                "С подтверждением",
-                "Без подтверждения",
+                "Со связью",
+                "Без связи",
                 "Есть кандидат по номеру",
                 "Повтор номера в журнале",
                 "Без результата",
                 "Пустой столбец U",
+                "Автосвязи",
+                "Связаны вручную",
+                "Требуют сверки",
             ]
         )
         self.search_timer = QTimer(self)
@@ -486,12 +592,14 @@ class ArchiveDialog(QDialog):
         ]
         self.progress = QProgressBar()
         layout.addWidget(self.progress)
-        self.status = QLabel("Совпадение номера требует подтверждения специалистом.")
+        self.status = QLabel("Автосвязь по номеру. Маркировку стыка на снимке программа не читает.")
         layout.addWidget(self.status)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(120)
         self.refresh_all()
+        if not read_setting(self.db,"auto_match_v1") and read_setting(self.db,"excel_path") and read_setting(self.db,"archive_folder"):
+            self.start(refresh_matches, self.db_path)
 
     def guard(self, fn):
         try:
@@ -534,7 +642,7 @@ class ArchiveDialog(QDialog):
         )
         if ok and ask(
             self,
-            f"Заменить журнал данными листа «{sheet}»?\nF — линия, J — стык, R — результат, S — заключение, U — дефекты.\nИзменённые и перемещённые строки потребуют повторного подтверждения.",
+            f"Заменить журнал данными листа «{sheet}»?\nF — линия, J — стык, R — результат, S — заключение, U — дефекты.\nОднозначные пары будут связаны автоматически. Ручные связи изменённых строк могут быть сброшены.",
         ):
             self.start(import_excel, self.db_path, path, sheet)
 
@@ -554,6 +662,7 @@ class ArchiveDialog(QDialog):
         journal = self.mode.currentIndex() == 0
         self.progress.setVisible(not free)
         self.stop.setEnabled(not free)
+        self.rematch.setEnabled(free)
         self.scan.setEnabled(free)
         self.excel.setEnabled(free)
         self.result_filter.setEnabled(journal)
@@ -614,7 +723,7 @@ class ArchiveDialog(QDialog):
         params = []
         if journal:
             source = " FROM journal j LEFT JOIN links l ON l.journal_id=j.id"
-            fields = """j.*,l.path AS linked_path,l.size AS linked_size,l.mtime AS linked_mtime,
+            fields = """j.*,l.confirmed AS manual_stamp,(SELECT reason FROM match_notes WHERE journal_id=j.id) AS note,l.path AS linked_path,l.size AS linked_size,l.mtime AS linked_mtime,
    (SELECT count(*) FROM files f WHERE j.report_key<>'' AND f.report_key=j.report_key) AS candidate_count,
    (SELECT count(*) FROM journal j2 WHERE j.report_key<>'' AND j2.report_key=j.report_key) AS journal_count"""
             filt = [
@@ -630,13 +739,16 @@ class ArchiveDialog(QDialog):
                 "j.report_key IN (SELECT report_key FROM journal WHERE report_key<>'' GROUP BY report_key HAVING COUNT(*)>1)",
                 "j.result_key=''",
                 "j.defects=''",
+                "l.path IS NOT NULL AND l.confirmed IS NULL",
+                "l.confirmed IS NOT NULL",
+                "l.path IS NULL AND j.report_key<>'' AND EXISTS (SELECT 1 FROM files f WHERE f.report_key=j.report_key)",
             ][self.result_filter.currentIndex()]
             if filt:
                 where.append(filt)
             order = " ORDER BY j.row_number DESC"
         else:
             source = " FROM files j LEFT JOIN links l ON l.path=j.path"
-            fields = "j.*,l.journal_id"
+            fields = "j.*,l.journal_id,l.confirmed AS manual_stamp"
             order = " ORDER BY j.name,j.path"
             if self.mode.currentIndex() == 2:
                 where.append("l.path IS NULL")
@@ -680,7 +792,7 @@ class ArchiveDialog(QDialog):
             for i, r in enumerate(self.rows):
                 if journal:
                     status = (
-                        "Подтверждён"
+                        ("Вручную" if r["manual_stamp"] else "Авто")
                         if r["linked_path"]
                         else ["Нет", "Кандидат", "Несколько"][
                             min(r["candidate_count"], 2)
@@ -688,6 +800,8 @@ class ArchiveDialog(QDialog):
                     )
                     if r["journal_count"] > 1 and not r["linked_path"]:
                         status = "Повтор №"
+                    if r["note"] and not r["linked_path"]:
+                        status = "Снята" if r["note"]=="Связь снята вручную" else "Сверить"
                     values = [
                         r[k]
                         for k in "row_number report control_date line joint dimension welder category result".split()
@@ -696,7 +810,7 @@ class ArchiveDialog(QDialog):
                     values = [
                         r["name"],
                         f'{r["size"]/1048576:.2f}',
-                        "Подтверждён" if r["journal_id"] else "Нет",
+                        ("Вручную" if r["manual_stamp"] else "Авто") if r["journal_id"] else "Нет",
                         r["path"],
                     ]
                 for col, val in enumerate(values):
@@ -750,7 +864,7 @@ class ArchiveDialog(QDialog):
                 f"""Заключение {r['report']}     Линия {r['line']}     Стык {r['joint']}     Чертёж {r['drawing']}     Материал {r['material']}    Количество (V): {r['exposures'] or '—'}    Строк с этим №: {r['journal_count']}
 U: {r['defects']}
 Интервалов: {r['intervals']}     Знаков <: {r['accepted_marks']}     Знаков >: {r['rejected_marks']}
-DCM: {r['linked_path'] or 'Не подтверждён'}"""
+DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
             )
 
     def candidate(self, r, manual=False):
@@ -807,6 +921,7 @@ DCM: {r['linked_path'] or 'Не подтверждён'}"""
             f"""Заключение {r['report']} от {r['control_date']}
 Линия {r['line']}   Стык {r['joint']}
 Файл {f['path']}
+Сверьте номер, линию и стык с маркировкой на снимке.
 Прежняя связь: {r['linked_path'] or 'нет'}
 Вы проверили снимок и подтверждаете соответствие?""",
         ):
@@ -824,6 +939,8 @@ DCM: {r['linked_path'] or 'Не подтверждён'}"""
                 (f["path"], r["id"]),
             ).fetchone():
                 raise ValueError("Файл уже связан с другой строкой.")
+            self.db.execute("DELETE FROM auto_block WHERE report_key=?", (r["report_key"],))
+            self.db.execute("DELETE FROM match_notes WHERE journal_id=?", (r["id"],))
             self.db.execute("DELETE FROM links WHERE journal_id=?", (r["id"],))
             self.db.execute(
                 "INSERT INTO links VALUES(?,?,?,?,?)",
@@ -833,12 +950,16 @@ DCM: {r['linked_path'] or 'Не подтверждён'}"""
 
     def unlink(self):
         r = self.selected()
-        if r["linked_path"] and ask(self, "Удалить связь с " + r["linked_path"] + "?"):
+        if r["linked_path"] and ask(self, "Удалить связь с " + r["linked_path"] + "? Автосвязь для этого номера отключится до ручной привязки."):
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 self.db.execute(
                     "DELETE FROM links WHERE journal_id=? AND path=?",
                     (r["id"], r["linked_path"]),
                 )
+                if self.db.execute("SELECT changes()").fetchone()[0] and r["report_key"]:
+                    self.db.execute("INSERT OR IGNORE INTO auto_block VALUES(?)",(r["report_key"],))
+                    self.db.execute("INSERT OR REPLACE INTO match_notes VALUES(?,?)",(r["id"],"Связь снята вручную"))
             self.refresh_all()
 
     def open_selected(self):
@@ -975,7 +1096,7 @@ class RedUsersLab151(engine.RedUsersLab):
             ).fetchone()
             if not row:
                 raise ValueError(
-                    "Нет подтверждённой связи. Проверьте соответствие в архиве (Ctrl+J)."
+                    "Нет связи. Проверьте соответствие в архиве (Ctrl+J)."
                 )
             return dict(row)
 
@@ -989,7 +1110,7 @@ class RedUsersLab151(engine.RedUsersLab):
 Размер {r['dimension']}    Категория {r['category']}
 Клеймо {r['welder']}    Результат {r['result']}
 U: {r['defects']}
-Подтверждено {r['confirmed_at']}""")
+{('Подтверждено ' + r['confirmed_at']) if r['confirmed_at'] else 'Автосвязь по номеру. Сверьте маркировку.'}""")
             box.exec()
         except Exception as exc:
             self.error(exc)
@@ -1028,6 +1149,7 @@ U: {r['defects']}
             if not ask(
                 self,
                 f"""Заключение {r['report']}    Линия {r['line']}    Стык {r['joint']}
+{"" if r["confirmed_at"] else "Автосвязь. Сверьте стык и линию на снимке."}
 Заполнить пустые поля ({len(additions)})?
 Сохранить прежние значения при расхождениях: {', '.join(conflicts) or 'расхождений нет'}.
 Решение специалиста не изменится.""",
@@ -1043,6 +1165,7 @@ U: {r['defects']}
             self.record["journal_import"] = dict(
                 journal_id=r["id"],
                 row_number=r["row_number"],
+                link_method="manual" if r["confirmed_at"] else "auto",
                 source_report=r["report"],
                 source_result=r["result"],
                 source_u=r["defects"],
@@ -1114,6 +1237,8 @@ U: {r['defects']}
             .replace("А", "A")
             .replace("В", "B")
         )
+        # Only the base category is used to select the volume-defect table.
+        category = re.sub(r"\([AБB]\)$", "", category)
         groups = {
             "IA": 1,
             "IБ": 1,
@@ -1129,6 +1254,11 @@ U: {r['defects']}
         }
         self.norm_group.setCurrentIndex(groups.get(category, 0))
         self.show_norm()
+        if category in groups:
+            self.norm_output.setText(
+                self.norm_output.text()
+                + "\n\nТаблица 12.2 · Только объёмные дефекты. Для других типов проверьте отдельные требования и примечания. Подгруппа сохранена в карточке."
+            )
         if category not in groups:
             self.info_message("Проверьте категорию и выберите группу вручную.")
 
