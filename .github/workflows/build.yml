@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.4.8 RK2 VISION Windows x64
+name: Build RedUsersLab 1.5.4.9 REPORT VISION Windows x64
 on:
   workflow_dispatch:
   push:
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.4.8' and hasattr(GVTools, 'Review')"
+        run: python -c "import PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.4.9' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -535,7 +535,7 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION,MacroRK.VERSION}=={"1.5.4.8"}
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION,MacroRK.VERSION}=={"1.5.4.9"}
               first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
               assert len(first["preview_sha256"])==64
               thumb=log.parent/first["preview"]
@@ -551,7 +551,23 @@ jobs:
               dialog.show()
               app.processEvents()
               dialog.reject()
-              print("MacroRK data, Atlas and collector checks passed.")
+              from PySide6.QtGui import QPdfWriter, QPainter
+              with patch.object(MacroRK,"registry_path",return_value=root/"test-history.sqlite3"):
+                  assert not MacroRK.repeated([mapped])
+                  writer = QPdfWriter(str(root/"example.pdf"))
+                  painter = QPainter(writer)
+                  painter.drawText(100,300,"REPORT")
+                  painter.end()
+                  del painter, writer
+                  (root/"example.xlsb").write_bytes(b"test")
+                  MacroRK.remember_pair(mapped,root,"example")
+                  assert MacroRK.repeated([mapped]) == [mapped[18]]
+                  history = MacroRK.ReportHistory(window,root)
+                  assert history.doc.pageCount()==1 and len(history.matches)==1
+                  history.search.setText("NO_MATCH_XYZ")
+                  assert history.path is None
+                  history.close()
+              print("MacroRK data, REPORT, Atlas and collector checks passed.")
               center.reject()
               print("AI center checks passed.")
               review.clear.click()
@@ -585,7 +601,7 @@ jobs:
           --name RedUsersLab --icon RedUsersLab.ico --add-data "RedUsersLab.ico;." --contents-directory _internal %RK_OPTION%
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
@@ -606,7 +622,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.4.8 | Industrial Digital Radiography
+          RedUsersLab 1.5.4.9 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -647,7 +663,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.4.8-RK2-VISION-Windows-x64
+          name: RedUsersLab-1.5.4.9-REPORT-VISION-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
