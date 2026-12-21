@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.9 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.5.0 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import hashlib
@@ -47,7 +47,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.9"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.0"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -57,6 +57,7 @@ FILTERS = [
     "Шов · обзор",
     "Шов · детали",
     "VISION",
+    "VISION PRO",
 ]
 COLORS = ("#47dfcf", "#ffbf69")
 CENTER = Qt.AlignmentFlag.AlignCenter
@@ -210,6 +211,9 @@ def weld_view(raw, photo, limits, settings, base, mode, strength):
 
 def render_filtered(mode, strength, *args):
     base = dv.process_image(*args)
+    if mode == 7:
+        return VisionPreview.vision_pro(args[0], args[1], base, strength / 100.0,
+                                        negative=args[3].get("negative", False))
     if mode == 6 and strength:
         return VisionPreview.vision_preview(args[0], args[1], base, strength / 100.0)
     if mode in (4, 5):
@@ -959,6 +963,81 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
     weld_width = 1.0
     weld_hidden = False
 
+    split_enabled = False
+    split_fraction = .5
+    split_reference = None
+    split_drag = False
+    split_cache = None
+
+    def clear(self):
+        self.split_drag = False
+        self.split_cache = None
+        super().clear()
+
+    def split_x(self):
+        return round(self.width() * self.split_fraction)
+
+    def has_split(self):
+        ref = self.split_reference
+        return (self.split_enabled and not self.weld_hidden and self.image is not None
+                and ref is not None and ref.image is not None
+                and ref.image.size() == self.image.size())
+
+    def draw_reference(self, painter, target):
+        if not self.has_split():
+            return
+        ref = self.split_reference
+        img = ref.image
+        if self.zoom < .98:
+            size = self.scaled_size
+            key = (img.cacheKey(), size)
+            if self.split_cache is None or self.split_cache[0] != key:
+                small = cv2.resize(ref.array, size, interpolation=cv2.INTER_AREA)
+                self.split_cache = (key, dv.qimage_gray(small))
+            img = self.split_cache[1]
+        painter.save()
+        transform = painter.worldTransform()
+        painter.resetTransform()
+        painter.setClipRect(0, 0, self.split_x(), self.height())
+        painter.setWorldTransform(transform)
+        painter.drawImage(target, img)
+        painter.restore()
+
+    def draw_divider(self):
+        if not self.has_split():
+            return
+        p = QPainter(self)
+        try:
+            x = self.split_x()
+            p.setPen(QPen(QColor("#55e6d1"), 2))
+            p.drawLine(x, 0, x, self.height())
+            p.fillRect(x-16, 8, 32, 25, QColor("#12554f"))
+            p.setPen(QColor("#ffffff"))
+            p.drawText(QRectF(x-16, 8, 32, 25), CENTER, "↔")
+            for start, label in ((x-115, "Исходное"), (x+18, "Обработка")):
+                if 0 <= start <= self.width()-97:
+                    box = QRectF(start, 8, 97, 25)
+                    p.fillRect(box, QColor(9, 20, 29, 220))
+                    p.drawText(box, CENTER, label)
+        finally:
+            p.end()
+
+    def mouseMoveEvent(self, event):
+        if self.split_drag:
+            self.split_fraction = min(.98, max(.02, event.position().x()/max(1, self.width())))
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.split_drag and event.button() == Qt.MouseButton.LeftButton:
+            self.mouseMoveEvent(event)
+            self.split_drag = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
     def draw_weld(self, p, t):
         if not self.weld_tracks or self.weld_hidden:
             return
@@ -984,6 +1063,12 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
         p.restore()
 
     def mousePressEvent(self, event):
+        if (self.has_split() and event.button() == Qt.MouseButton.LeftButton
+                and abs(event.position().x()-self.split_x()) <= (16 if event.position().y()<34 else 6)
+                and self.start is None):
+            self.split_drag = True
+            event.accept()
+            return
         if getattr(self, "review", None) and self.review.click(event):
             return
         if self.grab_band(event):
@@ -1002,6 +1087,7 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        self.draw_divider()
         if self.image is None or not (
             self.weld_tracks
             or (getattr(self, "review", None) and self.review.active)
@@ -1223,7 +1309,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.4.9 · VISION · Industrial Digital Radiography"
+            "RedUsersLab 1.5.5.0 · VISION PRO · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1443,7 +1529,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.9 VISION · REPORT</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.0 VISION PRO</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1720,6 +1806,20 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         proc.insertLayout(6, controls)
         proc.insertWidget(7, self.weld_note)
         self.setup_bands(proc)
+        self.view.split_reference = self.compare_view
+        row_pro = QHBoxLayout()
+        self.pro_button = self.button("VISION PRO", self.pro_preset)
+        self.pro_button.setStyleSheet("background:#12645c;color:white;font-weight:bold")
+        self.pro_button.setToolTip("Профиль PRO + адаптивное усиление 65 %. Сбрасывает ручное окно.")
+        self.split_button = QPushButton("До / после")
+        self.split_button.setCheckable(True)
+        self.split_button.setShortcut(QKeySequence("Ctrl+B"))
+        self.split_button.setToolTip("Ctrl+B · Перетащите вертикальную линию. Слева исходное автоокно.")
+        self.split_button.setStyleSheet("QPushButton:checked{background:#166358;color:white}")
+        self.split_button.toggled.connect(self.toggle_divider)
+        row_pro.addWidget(self.pro_button)
+        row_pro.addWidget(self.split_button)
+        proc.insertLayout(3, row_pro)
         self.review = Review(self, head, icon)
         self.ai_button = self.button("AI · Центр", self.open_ai)
         self.ai_button.setToolTip("Статистика и выборки по архиву · Ctrl+Shift+A")
@@ -1756,6 +1856,29 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.left_panel.setVisible(visible)
         self.tabs.setVisible(visible and not self.review.active)
         self.inspector.setVisible(visible)
+
+    def toggle_divider(self, enabled):
+        if enabled and self.compare_view.isVisible():
+            super().toggle_compare()
+        self.view.split_enabled = enabled
+        self.view.split_drag = False
+        self.view.split_cache = None
+        self.view.update()
+        self.view.setFocus()
+
+    def toggle_compare(self):
+        if hasattr(self, "split_button"):
+            self.split_button.setChecked(False)
+        super().toggle_compare()
+
+    def pro_preset(self):
+        if self.raw is None:
+            return
+        self.apply_profile("PRO")
+        self.quiet_button.setChecked(False)
+        self.strength.setValue(65)
+        self.filter_mode.setCurrentIndex(7)
+        self.view.setFocus()
 
     def vision_preset(self):
         if self.raw is None:
@@ -2421,7 +2544,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             elif fr.get("quiet_on"):
                 arguments = (fr.get("quiet_power", 30), mode, strength, *arguments)
                 function = render_quiet
-            elif mode in (1, 2, 3, 4, 5, 6) and strength:
+            elif mode in range(1, len(FILTERS)) and strength:
                 arguments = (mode, strength, *arguments)
                 function = render_filtered
         return super().submit(function, arguments, success, failure, background)
@@ -2432,7 +2555,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         if self.raw is not None and fr and not self.space_held:
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
-            if mode in (1, 2, 3, 4, 5, 6) and strength:
+            if mode in range(1, len(FILTERS)) and strength:
                 self.title_label.setText(
                     self.title_label.text() + f"  ·  {FILTERS[mode]} {strength}%"
                 )
