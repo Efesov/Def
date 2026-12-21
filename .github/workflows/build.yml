@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.5.1 AI VISION Windows x64
+name: Build RedUsersLab 1.5.5.2 VISION HYBRID Windows x64
 on:
   workflow_dispatch:
   push:
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.5.1' and hasattr(GVTools, 'Review')"
+        run: python -c "import PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.5.2' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -338,7 +338,7 @@ jobs:
                   time.sleep(0.01)
               assert not errors, errors
               assert window.raw is not None, "Frame load timeout"
-              assert window.current_record()["gv_filter"]==8 and window.strength.value()==65
+              assert window.current_record()["gv_filter"]==10 and window.strength.value()==65
               np.testing.assert_array_equal(window.raw, expected[0])
               with patch.object(MacroRK,"show") as launch:
                   window.export_pdf()
@@ -426,7 +426,7 @@ jobs:
               assert gv.contrast(a,(1,4,0))==(4,100)
               assert gv.contrast(a,(1,0,0))==(8,None)
               baseline = window.raw.copy()
-              for mode in (1,2,3,4,5,6,7,8,9):
+              for mode in (1,2,3,4,5,6,7,8,9,10):
                   window.filter_mode.setCurrentIndex(mode)
                   window.render_timer.stop()
                   window.render()
@@ -474,7 +474,39 @@ jobs:
               window.render_future.result(timeout=15)
               window.poll_jobs()
               np.testing.assert_array_equal(window.processed,pro_expected)
-              print("VISION PRO B, AI VISION D and split checks passed.")
+              window.hybrid_button.click()
+              assert window.filter_mode.currentIndex()==10
+              sliders=[x[0] for x in window.hybrid_controls]
+              assert [x.value() for x in sliders]==[120,125]
+              assert not window.hybrid_box.isHidden()
+              sliders[0].setValue(0)
+              sliders[1].setValue(100)
+              window.render_timer.stop()
+              window.render()
+              window.render_future.result(timeout=30)
+              window.poll_jobs()
+              np.testing.assert_array_equal(window.processed,ai_view)
+              window.overview_button.click()
+              assert window.filter_mode.currentIndex()==4 and window.hybrid_box.isHidden()
+              window.hybrid_button.click()
+              assert gv.hybrid_values(window.current_record())==(0,100)
+              window.reset_hybrid()
+              assert gv.hybrid_values(window.current_record())==(120,125)
+              assert gv.hybrid_values({})==(120,125)
+              assert gv.hybrid_values(dict(hybrid_long=-1, hybrid_fine=151))==(120,125)
+              window.render_timer.stop()
+              window.render()
+              window.render_future.result(timeout=30)
+              window.poll_jobs()
+              np.testing.assert_array_equal(window.raw,baseline)
+              np.testing.assert_array_equal(window.graph.data[3],values)
+              window.pro_button.click()
+              window.render_timer.stop()
+              window.render()
+              window.render_future.result(timeout=30)
+              window.poll_jobs()
+              np.testing.assert_array_equal(window.processed,pro_expected)
+              print("HYBRID, weld overview, PRO B, AI VISION D and split checks passed.")
               for mm,ok in [(1.49,False),(1.5,True),(3.0,True),(3.01,False)]:
                   assert gv.gap_value([0,0,1,0],mm)['within_range']==ok
               assert gv.gap_value([0,0,1,0],0) is None
@@ -567,7 +599,7 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.5.1"}
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.5.2"}
               assert MacroRK.VERSION=="1.5.4.9" and hasattr(MacroRK.ReportHistory,"release_preview")
               first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
               assert len(first["preview_sha256"])==64
@@ -670,7 +702,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.5.1 | Industrial Digital Radiography
+          RedUsersLab 1.5.5.2 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -685,7 +717,7 @@ jobs:
           Ctrl+Shift+N toggles adaptive grain suppression per exposure.
           Ctrl+Shift+A opens the local AI dataset center. Check all exported crops before use.
           Ctrl+Alt+V applies PRO + VISION at 65 percent. H uses a calibrated ruler.
-          New cards use VISION PRO B. AI VISION D is optional. Ctrl+B toggles the draggable comparison.
+          New cards use VISION HYBRID 65%, broad 120, fine 125. Existing modes are retained. Ctrl+B toggles the draggable comparison.
           Ctrl+E toggles display enhancement. Verify with original (hold Space).
           Display filters may amplify noise and create halos. No AI detection.
           Ctrl+J opens the archive. XLSX import is read-only.
@@ -712,7 +744,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.5.1-AI-VISION-Windows-x64
+          name: RedUsersLab-1.5.5.2-VISION-HYBRID-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
