@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.6 VISION. Archive extension for the unchanged 1.5.0 viewer."""
+"""RedUsersLab 1.5.4.8 VISION. Archive extension for the unchanged 1.5.0 viewer."""
 
 import sys, os, re, math, hashlib, json, sqlite3, threading, tempfile, queue
 from pathlib import Path
@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 import DefectVision as engine
 
-VERSION = engine.VERSION = "1.5.4.6"
+VERSION = engine.VERSION = "1.5.4.8"
 APP_NAME = "RedUsersLab"
 PAGE_SIZE = 200
 time_now = engine.now
@@ -382,6 +382,13 @@ def discover_dcm(folders, progress=None, cancel=None, strict=True):
                                 & 0x400
                             ):
                                 continue
+                            # Ignore bundled test datasets when a parent drive is selected.
+                            parts = tuple(v.casefold() for v in Path(e.path).parts)
+                            if parts[-3:] == ("pydicom", "data", "test_files") and (
+                                "_internal" in parts or "site-packages" in parts
+                            ):
+                                skipped += 1
+                                continue
                             pending.append(e.path)
                             continue
                         if not e.name.lower().endswith(".dcm") or len(e.name) <= 4:
@@ -469,7 +476,9 @@ def convert_excel_row(values, number, source, sheet):
         return
     if not report and not (line and joint and (result or u)):
         return
-    original = json.dumps(c, ensure_ascii=False)
+    # Preserve A:Z layout for existing archives. AF is only used by the RK macro.
+    extra = clean_text(values[31]) if len(values) >= 32 else ""
+    original = json.dumps(c + ([""] * 5 + [extra] if extra else []), ensure_ascii=False)
     identity = f"{normalized_path(source)}|{sheet}|{number}|{original}"
     key = hashlib.sha256(identity.encode()).hexdigest()
     return (
@@ -517,7 +526,7 @@ def import_excel(db_path, path, sheet, progress, cancel):
         db.execute("DELETE FROM journal")
         count = recognized = 0
         insert = "INSERT INTO journal VALUES(" + ",".join(["?"] * 27) + ")"
-        for i, values in enumerate(ws.iter_rows(max_col=26, values_only=True), 1):
+        for i, values in enumerate(ws.iter_rows(max_col=32, values_only=True), 1):
             checkpoint(cancel)
             row = convert_excel_row(values, i, path, sheet)
             if row:
@@ -566,7 +575,7 @@ def write_excel_export(rows, target, cancel=None):
             for row in rows:
                 checkpoint(cancel)
                 cells = []
-                for val in json.loads(row["original_row"]) + [row["linked_path"] or ""]:
+                for val in json.loads(row["original_row"])[:26] + [row["linked_path"] or ""]:
                     cell = WriteOnlyCell(page, value=str(val))
                     cell.data_type = "s"
                     cells.append(cell)
@@ -768,6 +777,7 @@ class ArchiveDialog(QDialog):
         b = bar()
         self.open_btn = button(b, "Открыть DCM", self.open_selected)
         self.actions = [
+            button(b, "Макрос РК", self.run_rk),
             button(b, "Подтвердить соответствие", lambda: self.link(False)),
             button(b, "Связать вручную", lambda: self.link(True)),
             button(b, "Удалить связь", self.unlink),
@@ -1176,6 +1186,12 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
                         (r["id"], "Связь снята вручную"),
                     )
             self.refresh_all()
+
+    def run_rk(self):
+        import MacroRK
+        if self.mode.currentIndex() != 0:
+            raise ValueError("Выберите журнал РК.")
+        MacroRK.show(self, self.selected())
 
     def open_selected(self):
         if self.future:
