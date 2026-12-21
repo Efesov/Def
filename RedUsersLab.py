@@ -575,7 +575,9 @@ def write_excel_export(rows, target, cancel=None):
             for row in rows:
                 checkpoint(cancel)
                 cells = []
-                for val in json.loads(row["original_row"])[:26] + [row["linked_path"] or ""]:
+                for val in json.loads(row["original_row"])[:26] + [
+                    row["linked_path"] or ""
+                ]:
                     cell = WriteOnlyCell(page, value=str(val))
                     cell.data_type = "s"
                     cells.append(cell)
@@ -753,13 +755,13 @@ class ArchiveDialog(QDialog):
             combo.currentIndexChanged.connect(self.reset_page)
         button(b, "Сброс", self.reset)
         self.table = QTableWidget()
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
         self.table.setAlternatingRowColors(True)
         self.table.setStyleSheet(
-            "QTableWidget{background:#10151b;alternate-background-color:#171e27;gridline-color:#2e3846;selection-background-color:#722626} QHeaderView::section{background:#293442;padding:6px}"
+            "QTableWidget{background:#10151b;alternate-background-color:#171e27;gridline-color:#2e3846;selection-background-color:#12655f;selection-color:white} QHeaderView::section{background:#293442;padding:6px}"
         )
         self.table.currentCellChanged.connect(self.show_details)
         self.table.cellDoubleClicked.connect(lambda: self.guard(self.open_selected))
@@ -770,6 +772,10 @@ class ArchiveDialog(QDialog):
         b.addWidget(self.page_label)
         self.next = button(b, "Вперёд ▶", lambda: self.step(1))
         b.addStretch()
+        self.selection_hint = QLabel()
+        self.selection_hint.setStyleSheet("color:#73daca")
+        b.addWidget(self.selection_hint)
+        self.selection_clear = button(b, "Снять выделение", self.table.clearSelection)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
         self.details.setMaximumHeight(115)
@@ -787,6 +793,7 @@ class ArchiveDialog(QDialog):
                 lambda: QApplication.clipboard().setText(self.selected()["defects"]),
             ),
         ]
+        self.table.itemSelectionChanged.connect(self.selection_changed)
         self.progress = QProgressBar()
         layout.addWidget(self.progress)
         self.status = QLabel(
@@ -864,9 +871,34 @@ class ArchiveDialog(QDialog):
         self.scan.setEnabled(free)
         self.excel.setEnabled(free)
         self.result_filter.setEnabled(journal)
-        self.open_btn.setEnabled(free and bool(self.rows))
-        for w in self.actions + [self.export]:
-            w.setEnabled(free and journal and bool(self.rows))
+        self.export.setEnabled(free and journal and bool(self.rows))
+        self.selection_changed()
+
+    def picked_indices(self):
+        return sorted(
+            {
+                i
+                for rect in self.table.selectedRanges()
+                for i in range(rect.topRow(), rect.bottomRow() + 1)
+                if 0 <= i < len(self.rows)
+            }
+        )
+
+    def selection_changed(self):
+        journal = self.mode.currentIndex() == 0
+        count = len(self.picked_indices())
+        free = self.future is None
+        self.selection_hint.setVisible(journal)
+        self.selection_clear.setVisible(journal)
+        self.selection_hint.setText(
+            f"Строк на странице выбрано {count}   •   Мышь — область   •   Ctrl — добавить   •   Shift — диапазон"
+        )
+        self.actions[0].setText(f"Макрос РК  ·  {count}" if count else "Макрос РК")
+        self.actions[0].setEnabled(free and journal and count > 0)
+        self.open_btn.setEnabled(free and count == 1)
+        for w in self.actions[1:]:
+            w.setEnabled(free and journal and count == 1)
+        self.show_details()
 
     def poll(self):
         while not self.messages.empty():
@@ -906,7 +938,7 @@ class ArchiveDialog(QDialog):
     def refresh_all(self):
         self.stats_label.setText(stats(self.db))
         roots = archive_roots(self.db)
-        self.sources.setToolTip("\n".join(map(str,roots)))
+        self.sources.setToolTip("\n".join(map(str, roots)))
         self.sources.setText(
             "Архив: "
             + (
@@ -990,6 +1022,17 @@ class ArchiveDialog(QDialog):
         table.setUpdatesEnabled(False)
         try:
             table.clear()
+            table.clearSelection()
+            table.setSelectionBehavior(
+                QAbstractItemView.SelectionBehavior.SelectItems
+                if journal
+                else QAbstractItemView.SelectionBehavior.SelectRows
+            )
+            table.setSelectionMode(
+                QAbstractItemView.SelectionMode.ExtendedSelection
+                if journal
+                else QAbstractItemView.SelectionMode.SingleSelection
+            )
             table.setColumnCount(len(headers))
             table.setHorizontalHeaderLabels(headers)
             table.setRowCount(len(self.rows))
@@ -1058,13 +1101,19 @@ class ArchiveDialog(QDialog):
         self.show_details()
 
     def selected(self):
-        i = self.table.currentRow()
-        return self.rows[i] if 0 <= i < len(self.rows) else None
+        picked = self.picked_indices()
+        return self.rows[picked[0]] if len(picked) == 1 else None
 
     def show_details(self, *args):
         r = self.selected()
         if not r:
-            self.details.clear()
+            picked = self.picked_indices()
+            self.details.setPlainText(
+                "\n".join(
+                    f"{self.rows[i]['report']}     •     {self.rows[i]['line']}     /     {self.rows[i]['joint']}     •     {self.rows[i]['result']}"
+                    for i in picked
+                )
+            )
         elif self.mode.currentIndex():
             self.details.setPlainText(
                 r["path"] + "\nПиксельные данные проверяются при открытии."
@@ -1189,9 +1238,13 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
 
     def run_rk(self):
         import MacroRK
+
         if self.mode.currentIndex() != 0:
             raise ValueError("Выберите журнал РК.")
-        MacroRK.show(self, self.selected())
+        rows = [self.rows[i] for i in self.picked_indices()]
+        if not rows:
+            raise ValueError("Выделите ячейки журнала.")
+        MacroRK.show(self, rows[0] if len(rows) == 1 else rows)
 
     def open_selected(self):
         if self.future:
@@ -1361,7 +1414,7 @@ class RedUsersLab151(engine.RedUsersLab):
         self.watch_imported.clear()
         self.watch_busy = False
         self.watch_status.setText(f"Автоимпорт DCM · папок {len(roots)}")
-        self.watch_status.setToolTip("\n".join(map(str,roots)))
+        self.watch_status.setToolTip("\n".join(map(str, roots)))
         self.watch_status.setStyleSheet("color:#4ade80")
         self.check_folder()
 
