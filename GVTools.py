@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.0 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.4.1 — raw GV profiles, region contrast and display filters."""
 
 import csv
 import hashlib
@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMessageBox, QInputDialog
 import VisionPreview
 import WeldRegion
 import WeldTools
@@ -45,7 +45,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.0"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.4.1"
 FILTERS = [
     "Без усиления",
     "Локальный контраст",
@@ -319,6 +319,15 @@ STATUS = {"pending": "На проверке", "positive": "Подтвержде�
 KEY = "indication_reviews_v1"
 
 
+def review_counts(rows):
+    from collections import Counter
+    yes = [r for r in rows if r["status"] == "positive"]
+    return dict(frames=len({r["exposure"] for r in rows}), positive=len(yes),
+                manual=sum(r["mode"] == "manual" for r in yes),
+                negative=sum(r["status"] == "negative" for r in rows),
+                classes=dict(Counter(r.get("class_code") or "Без класса" for r in yes)))
+
+
 def export_file(target, source, stamp, frames, rows):
     """Export a portable manifest. No pixels, local paths or journal data."""
     target = Path(target)
@@ -335,7 +344,8 @@ def export_file(target, source, stamp, frames, rows):
         source=Path(source).name,
         sha256=sha.hexdigest(),
         coordinates="original pixels [x0,y0,x1,y1), exposure starts at 1",
-        scope="Reviewed candidate boxes only. Negative rejects this proposal only. Other pixels are unlabeled.",
+        statistics=review_counts(rows),
+        scope="Reviewed suggestions and confirmed manual boxes only. Negative rejects this proposal only. Other pixels are unlabeled.",
         exposures=frames,
         reviews=rows,
     )
@@ -436,6 +446,9 @@ class Review:
             proxy.currentIndexChanged.connect(original.setCurrentIndex)
             original.currentIndexChanged.connect(proxy.setCurrentIndex)
             col.addWidget(proxy)
+        self.add_box = w.button("+  Обвести вручную", self.start_manual)
+        self.add_box.setStyleSheet("QPushButton:enabled{color:#62e8c6;background:#173334;border:1px solid #296661}")
+        col.addWidget(self.add_box)
         self.zoom = w.button("К метке", self.focus)
         row(self.zoom, w.button("К шву", w.fit_weld), w.button("Весь кадр", w.fit_view))
         self.summary = QLabel()
@@ -482,6 +495,7 @@ class Review:
                 "OTHER",
             ):
                 self.klass.addItem(label, label.split()[0])
+        self.klass.addItem("H — тепловой зазор", "H")
         col.addWidget(self.klass)
         self.accept = w.button("✓  Подтвердить", lambda: self.decide("positive"))
         self.reject = w.button("×  Отклонить", lambda: self.decide("negative"))
@@ -506,11 +520,79 @@ class Review:
             "ЛКМ — выбор, ПКМ — решение. Класс выберите до подтверждения. Отказ касается только подсказки. Удерживайте пробел на снимке для сверки."
         )
         self.note.setStyleSheet("color:#97abc1;font-size:12px")
+        self.totals = w.label()
+        self.totals.setStyleSheet("color:#b6dfeb;background:#142332;padding:8px;border-radius:5px")
+        col.addWidget(self.totals)
         col.addWidget(self.note)
         col.addStretch()
         self.output = w.button("Экспорт разметки DCM  ·  JSON", self.export)
         col.addWidget(self.output)
         self.sync()
+
+    def start_manual(self):
+        if not self.active or self.w.raw is None:
+            return
+        if self.v.picking == "manual":
+            self.w.tool("pan")
+            return
+        self.w.tool("roi")
+        self.v.picking = "manual"
+        self.draw_token = self.w.frame_token
+        self.add_box.setText("Отмена · ПКМ")
+        self.v.setFocus()
+        self.w.statusBar().showMessage("Обведите одну индикацию мышью. ПКМ — отмена.")
+
+    def finish_manual(self, data):
+        w = self.w
+        w.tool("pan")
+        token = self.draw_token
+        if not self.active or w.raw is None or token != w.frame_token or w.space_held:
+            return
+        x, y, a, b = map(int, data)
+        h, width = w.raw.shape
+        if not (0 <= x < a <= width and 0 <= y < b <= h):
+            return
+        box = [x, y, a, b]
+        key = "manual:" + ",".join(map(str, box))
+        if key in self.records():
+            self.sync_keep(key)
+            return
+        for other, entry in self.records().items():
+            if entry["bbox"] == box:
+                w.info_message("Для этих координат уже есть решение. Проверьте прежнюю метку.")
+                return
+        labels = [self.klass.itemText(i) for i in range(1, self.klass.count())]
+        choice, ok = QInputDialog.getItem(w, "Подтвердить ручную метку",
+            f"Экспозиция {w.index+1} · {a-x} × {b-y} px\nВыберите класс. OK сохранит подтверждённую область.",
+            labels, 0, False)
+        if not ok or not self.active or token != w.frame_token:
+            return
+        try:
+            dv.verify_source(w.path, w.stamp)
+        except Exception as exc:
+            w.error(exc)
+            return
+        fr = w.current_record()
+        prev = fr.get(KEY, {})
+        entry = dict(mode="manual", bbox=box, class_code=self.klass.itemData(labels.index(choice)+1),
+                     status="positive", updated=datetime.now(timezone.utc).isoformat(), version=VERSION)
+        fr[KEY] = {**prev, key: entry}
+        if not w.save_record():
+            fr[KEY] = prev
+            w.mark_dirty()
+        self.sync_keep(key)
+
+    def update_counts(self):
+        if not self.w.record:
+            self.totals.clear()
+            return
+        frames, rows = manifest(self.w)
+        s = review_counts(rows)
+        classes = "   ".join(f"{k} × {v}" for k, v in sorted(s["classes"].items()))
+        self.totals.setText(
+            f"DCM   ·   С решениями {s['frames']} из {len(frames)}\n"
+            f"Подтверждено {s['positive']}   ·   Вручную {s['manual']}\n"
+            f"Отклонено подсказок {s['negative']}\n" + classes)
 
     def open(self, on):
         w = self.w
@@ -531,6 +613,7 @@ class Review:
             if not self.mode.currentIndex():
                 self.mode.setCurrentIndex(1)
         else:
+            w.cancel_pick()
             weld, mode, level = self.previous
             w.screen_mode.setCurrentIndex(mode)
             w.sensitivity_mode.setCurrentIndex(level)
@@ -543,6 +626,7 @@ class Review:
     def sync(self):
         w = self.w
         v = self.v
+        keep = self.items[self.idx][0] if self.idx >= 0 and self.token and self.token[0] == w.frame_token else None
         self.idx = -1
         self.items = []
         self.token = None
@@ -550,10 +634,12 @@ class Review:
         if not self.active:
             return
         mode = v.mark_kind
-        if w.raw is not None and w.current_record() is not None and mode:
+        self.add_box.setEnabled(w.raw is not None)
+        self.update_counts()
+        if w.raw is not None and w.current_record() is not None:
             self.token = (w.frame_token, w.hint_key)
             h, b = w.raw.shape
-            for x, y, dx, dy in v.suggestions:
+            for x, y, dx, dy in (v.suggestions if mode else ()):
                 box = [
                     max(0, int(x)),
                     max(0, int(y)),
@@ -571,9 +657,9 @@ class Review:
             )
             known = {k for k, _ in self.items}
             for k, entry in self.records().items():
-                if entry["mode"] == FIELDS[mode] and k not in known:
+                if entry["mode"] in ("manual", FIELDS[mode]) and k not in known:
                     self.items.append((k, entry["bbox"]))
-        self.select(0)
+        self.select(next((i for i, (k, _) in enumerate(self.items) if k == keep), 0))
 
     def status(self, key):
         return self.records().get(key, {}).get("status", "pending")
@@ -601,6 +687,7 @@ class Review:
         ):
             b.setEnabled(bool(n))
         self.skip.setEnabled(yes + no < n)
+        self.clear.setText("Снять решение")
         self.clear.setEnabled(False)
         self.output.setEnabled(w.record is not None)
         self.klass.setCurrentIndex(0)
@@ -623,6 +710,9 @@ class Review:
             self.preview.setText(msg or "Нет подсказок в этой зоне")
             return
         k, box = self.items[self.idx]
+        if k.startswith("manual:"):
+            self.reject.setEnabled(False)
+            self.clear.setText("Удалить рамку")
         st = self.status(k)
         self.clear.setEnabled(st != "pending")
         label = self.records().get(k, {}).get("class_code")
@@ -708,13 +798,16 @@ class Review:
             return
         key, box = self.items[self.idx]
         fr = w.current_record()
+        manual = key.startswith("manual:")
+        if manual and (status == "negative" or (status == "positive" and not self.klass.currentData())):
+            return
         prev = fr.get(KEY, {})
         rows = prev.copy()
         if status == "pending":
             rows.pop(key, None)
         else:
             rows[key] = dict(
-                mode=FIELDS[self.v.mark_kind],
+                mode="manual" if manual else FIELDS[self.v.mark_kind],
                 bbox=box,
                 status=status,
                 class_code=self.klass.currentData() if status == "positive" else None,
@@ -751,7 +844,7 @@ class Review:
             radius = max(7.0, max(r.width(), r.height()) * 0.5 + 3)
             for ink, width in [("#101721", 3.6), (color, 1.8)]:
                 p.setPen(QPen(QColor(ink), width))
-                if self.v.mark_kind == 1:
+                if self.v.mark_kind == 1 and not k.startswith("manual:"):
                     p.drawEllipse(pt, radius, radius)
                 else:
                     p.drawRoundedRect(r.adjusted(-3, -3, 3, 3), 3, 3)
@@ -808,11 +901,11 @@ class Review:
             menu = QMenu(v)
             actions = {
                 menu.addAction(title): s
-                for title, s in [
+                for title, s in ([("Обновить класс", "positive"), ("Удалить рамку", "pending")] if item[0].startswith("manual:") else [
                     ("✓   Подтвердить", "positive"),
                     ("×   Отклонить подсказку", "negative"),
                     ("Снять решение", "pending"),
-                ]
+                ])
             }
             choice = menu.exec(event.globalPosition().toPoint())
             menu.deleteLater()
@@ -1119,7 +1212,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.4.0 · VISION · Industrial Digital Radiography"
+            "RedUsersLab 1.5.4.1 · VISION · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1339,7 +1432,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.0 VISION</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.4.1 VISION</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1828,6 +1921,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             self.tool("pan")
 
     def tool(self, name):
+        if getattr(self.view, "picking", None) == "manual":
+            self.review.add_box.setText("+  Обвести вручную")
         self.view.picking = None
         if hasattr(self, "choose_snr"):
             self.choose_snr.setText("Указать центр")
@@ -1854,6 +1949,9 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         )
 
     def on_selection(self, kind, data):
+        if kind == "roi" and self.view.picking == "manual":
+            self.review.finish_manual(data)
+            return
         if kind == "roi" and self.view.picking:
             fr = self.current_record()
             if fr is not None and self.raw is not None:
