@@ -1,4 +1,4 @@
-"""RedUsersLab • запуск оригинального Протокол_РК в отдельном Excel на Windows."""
+"""RedUsersLab • автоматическое заполнение оригинального бланка РК в Excel для Windows."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -12,8 +12,9 @@ import re
 import sys
 import tempfile
 from uuid import uuid4
-from PySide6.QtCore import QStandardPaths, QTimer, Qt
+from PySide6.QtCore import QSettings, QStandardPaths, QTimer, Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
     QLabel,
@@ -181,95 +182,256 @@ def ensure_unique(rows):
         names.add(name)
 
 
-def generate_many(src, folder, rows):
+def decimal_text(x):
+    return format(x, ".14g").replace(".", ",")
+
+
+def exposure_settings(d, t):
+    # Таблица из Протокол_РК. Если в исходнике ветка не задаёт режим,
+    # не переносим параметры предыдущего стыка.
+    machine = "Март-200"
+    voltage, current = 200, "1,5"
+    if d <= 100:
+        duration = "18 сек." if t <= 5 else "36 сек." if t <= 9 else "2 мин."
+        if t > 9:
+            voltage = 240
+    elif d <= 400:
+        if t > 13:
+            raise ValueError(
+                "Для этого типоразмера в исходном макросе нет режима экспозиции."
+            )
+        duration = str((35 if d <= 250 else 65) + (20 if t > 8 else 0)) + " сек."
+    elif d <= 1500:
+        machine = "RayCraft XS-250" if t <= 8 else "RayCraft XS-300"
+        if d <= 800:
+            duration = ("3" if t <= 8 else "6" if t <= 13 else "12") + " мин."
+        else:
+            duration = ("8" if t <= 8 else "12" if t <= 13 else "15") + " мин."
+        voltage, current = (240, "1,5") if d <= 800 and t <= 8 else (220, "3,0")
+    else:
+        machine = "Март-200; Денситометр ДП 5004, Рег.№42962-09; Негатоскоп НС 100х240 СД АРГО №73-1"
+        current, duration = "3,0", "30 мин."
+    return {
+        "J14": "Рентгеновский аппарат " + machine,
+        "H13": str(voltage) + " кВ",
+        "L13": current + " мА",
+        "O13": duration,
+    }
+
+
+def sensitivity(category, d, t):
+    second = category.replace("l", "I").replace("|", "I").endswith(("-I", "-II"))
+    limits = (5, 9, 12, 20, 30, 40, 50, 70, 100, 140, 200, 300)
+    values = (
+        (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.75, 1, 1.25, 1.5, 2, 2.5)
+        if second
+        else (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 1, 1.25, 1.5, 2, 2.5)
+    )
+    for bound, value in zip(limits, values):
+        if t * (2 if d < 90 else 1) <= bound:
+            return decimal_text(value) + "; 2,3-3,0"
+    raise ValueError("Нет чувствительности в таблице макроса.")
+
+
+def report_cells(c):
+    d, t, n = c[11], c[12], c[21]
+    circumference = d * 3.1415926
+    step = next((x for x in (100, 150, 200, 240, 300) if circumference / n <= x), None)
+    if step is None:
+        step = 300
+        n = math.ceil(circumference / step)
+    if not 1 <= n <= 500:
+        raise ValueError("Проверьте диаметр и количество экспозиций.")
+    desc = [""] * n
+    notes = [""] * n
+    coords = d > 88
+    if c[20].upper() != "ДНО":
+        for raw in c[20].split(";;"):
+            item = raw.strip()
+            if not item:
+                continue
+            span = re.fullmatch(r"\(\s*(\d+)\s*-\s*(\d+)\s*\)\s*(.+)", item, re.S)
+            number = re.fullmatch(r"(\d+)\)\s*(.+)", item, re.S)
+            if span:
+                coords = True
+                start, end = map(int, span.groups()[:2])
+                if start >= n * step or end > n * step or (end and end < start):
+                    raise ValueError("Проверьте координаты U — " + item)
+                for j in range(
+                    start // step,
+                    (end - 1) // step + 1 if end > start else start // step + 1,
+                ):
+                    desc[j] += span[3] + "; "
+                    if ">" in span[3]:
+                        b = min(end, step * (j + 1))
+                        notes[
+                            j
+                        ] += f"({max(start,j*step)}-{0 if b>circumference else b}); "
+            elif number:
+                if not 1 <= int(number[1]) <= n:
+                    raise ValueError("Номер экспозиции вне диапазона")
+                desc[int(number[1]) - 1] += number[2] + ";"
+            elif item.startswith("("):
+                raise ValueError("Не удалось разобрать интервал U — " + item)
+            else:
+                desc[0] += item + ";"
+        if not any(desc):
+            raise ValueError("Пустое описание в U.")
+    if ">" in c[20] and c[17].upper() == "ГОДЕН":
+        raise ValueError(
+            "В журнале указано «Годен», а в U есть знак >. Сверьте запись."
+        )
+    split = c[17].upper() == "НЕ ГОДЕН"
+    if split and not any(">" in v for v in desc):
+        raise ValueError("В U не указаны участки для решения «НЕ ГОДЕН».")
+    date = (c[2] - datetime(1899, 12, 30)).days
+    tech = "01" if c[31] != "П" and d <= 90 and n < 5 else "02"
+    fields = exposure_settings(d, t)
+    fields.update(
+        {
+            "G3": "ЗАКЛЮЧЕНИЕ № " + c[18],
+            "P5": c[1],
+            "P6": c[5],
+            "P7": c[8],
+            "I6": date,
+            "R23": date,
+            "R25": date,
+            "P12": c[2].strftime("%d.%m.%Y"),
+            "J11": "ТК-ТПИ-РК-" + tech + ";",
+            "J12": "",
+            "R13": "0,027 мм",
+            "B21": c[9],
+            "C21": c[3],
+            "E21": " - ".join(
+                decimal_text(c[k]) + "x" + decimal_text(c[k + 1]) for k in (11, 13)
+            ),
+            "G21": c[15],
+            "H21": c[16],
+            "I21": c[7],
+            "P21": c[17],
+            "V16": int(d < 100 or c[21] == 1),
+            "V17": int(d >= 100 and c[21] != 1),
+        }
+    )
+    # Строки J15 и J16 уже заполнены в проверенном оригинале.
+    sens = sensitivity(c[8], d, t)
+    detail = {}
+    for j, text in enumerate(desc):
+        k = str(j + 21)
+        pos = text.find(";", 44)
+        if len(text) > 55 and pos >= 0:
+            text = text[: pos + 1] + "\n" + text[pos + 1 :]
+        detail["A" + k] = j + 1
+        detail["J" + k] = f"{step*j}-{step*(j+1) if j+1<n else 0}" if coords else j + 1
+        detail["L" + k] = sens
+        detail["M" + k] = text.strip() or "Дефектов не обнаружено"
+        if split:
+            detail["P" + k] = "НЕ ГОДЕН" if ">" in text else "ГОДЕН"
+        if notes[j]:
+            detail["R" + k] = notes[j].strip()
+    return fields, detail, n, split
+
+
+def put(form, addr, value):
+    cell = form.Range(addr)
+    if isinstance(value, str):
+        cell.NumberFormat = "@"
+    cell.Value2 = value
+    if cell.HasFormula or (value != "" and cell.Value2 != value):
+        raise ValueError(f"Excel изменил значение в {addr}.")
+
+
+def export_one(excel, template_sheet, plan, root, stem):
+    fields, detail, n, split = plan
+    template_sheet.Copy()
+    result = excel.ActiveWorkbook
+    if result.Worksheets.Count != 1:
+        raise RuntimeError("Не удалось скопировать бланк.")
+    try:
+        form = result.Worksheets(1)
+        form.Name = "заключение РК"
+        for addr, value in fields.items():
+            put(form, addr, value)
+        if split:
+            group = form.Range("P21:Q22")
+            group.UnMerge()
+            group.HorizontalAlignment = 7
+            group.VerticalAlignment = -4108
+            group.WrapText = True
+            group.Borders(12).LineStyle = 1
+        for _ in range(n - 2):
+            form.Range("A22").EntireRow.Insert(Shift=-4121, CopyOrigin=0)
+        for addr, value in detail.items():
+            put(form, addr, value)
+        for i in range(21, 21 + n):
+            if detail["M" + str(i)] != "Дефектов не обнаружено":
+                form.Range(f"M{i}").EntireRow.AutoFit()
+        form.PageSetup.PrintArea = "$A$1:$S$" + str(40 + n)
+        for link in result.LinkSources(1) or ():
+            result.BreakLink(link, 1)
+        form.Calculate()
+        xlsb = root / (stem + ".xlsb")
+        pdf = root / (stem + ".pdf")
+        result.SaveAs(str(xlsb), 50)
+        form.ExportAsFixedFormat(0, str(pdf), 0, False, False)
+        if not xlsb.stat().st_size or not pdf.read_bytes().startswith(b"%PDF-"):
+            raise OSError("Не получена пара XLSB и PDF.")
+    finally:
+        result.Close(False)
+    return xlsb, pdf
+
+
+def generate_many(src, folder, rows, progress=None):
     ensure_unique(rows)
+    plans = [report_cells(c) for c in rows]
     import pythoncom
     from win32com.client import DispatchEx
 
-    pythoncom.CoInitialize()
-    try:
-        with tempfile.TemporaryDirectory(prefix="RUL_RK_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="RUL_RK_") as tmp:
+        pythoncom.CoInitialize()
+        excel = book = sheet = None
+        try:
             root = Path(tmp)
             file = root / "RK.xlsm"
             copy_checked(src, file)
-            out = root / "заключения"
+            excel = DispatchEx("Excel.Application")
+            excel.AutomationSecurity = 3
+            excel.Visible = False
+            excel.DisplayAlerts = False
+            excel.EnableEvents = False
+            excel.AskToUpdateLinks = False
+            book = excel.Workbooks.Open(
+                str(file), UpdateLinks=0, ReadOnly=True, AddToMru=False
+            )
+            sheet = book.Worksheets("Образец РК")
             prefix = rows[0][18].replace("/", "-") if len(rows) == 1 else "RK"
-            files = []
-            xl = DispatchEx("Excel.Application")
-            book = sheet = result = None
-            try:
-                # Follow the user's Excel Trust Center policy. Do not enable blocked macros.
-                xl.AutomationSecurity = 2
-                xl.Visible = True
-                xl.EnableEvents = False
-                with suppress(Exception):
-                    xl.IgnoreRemoteRequests = True
-                book = xl.Workbooks.Open(
-                    str(file), UpdateLinks=0, ReadOnly=True, AddToMru=False
-                )
-                sheet = book.Worksheets("Start")
-                fill_many(sheet, rows)
-                xl.Run("'RK.xlsm'!Протокол_РК")
-                xl.AutomationSecurity = 3
-                for c in rows:
-                    stem = c[18].replace("/", "-")
-                    xlsb = out / (stem + ".xlsb")
-                    pdf = out / (stem + ".pdf")
-                    if not xlsb.is_file():
-                        continue
-                    result = xl.Workbooks.Open(
-                        str(xlsb), UpdateLinks=0, ReadOnly=True, AddToMru=False
-                    )
-                    form = result.Worksheets("заключение РК")
-                    for addr, v in [
-                        ("G3", "ЗАКЛЮЧЕНИЕ № " + c[18]),
-                        ("B21", c[9]),
-                        ("C21", c[3]),
-                        ("P6", c[5]),
-                    ]:
-                        if str(form.Range(addr).Value2).strip() != v:
-                            raise ValueError(
-                                f"{stem} — расхождение с журналом в {addr}."
-                            )
-                    form.ExportAsFixedFormat(0, str(pdf), 0, False, False)
-                    result.Close(False)
-                    form = result = None
-                    if not pdf.is_file() or not pdf.read_bytes().startswith(b"%PDF-"):
-                        raise ValueError(f"Не получен PDF для {stem}")
-                    files.extend((xlsb, pdf))
-                if not files:
-                    raise ValueError(
-                        "Нет готовых заключений. Проверьте выделение на листе Start и доступность VBA."
-                    )
-            finally:
-                with suppress(Exception):
-                    xl.DisplayAlerts = False
-                for wb in (result, book):
-                    if wb is not None:
-                        with suppress(Exception):
-                            wb.Close(False)
-                wb = None
-                with suppress(Exception):
-                    xl.DisplayAlerts = True
-                    xl.EnableEvents = True
-                    xl.IgnoreRemoteRequests = False
-                    if xl.Workbooks.Count == 0:
-                        xl.Quit()
-                form = sheet = book = result = xl = None
-            # Only publish a complete pair. New output folder for every invocation.
             dest = Path(tempfile.mkdtemp(prefix=prefix + "_", dir=folder))
-            try:
-                for f in files:
-                    with (dest / f.name).open("xb") as target:
-                        target.write(f.read_bytes())
-            except Exception:
-                for f in files:
-                    (dest / f.name).unlink(missing_ok=True)
-                dest.rmdir()
-                raise
+            for i, (c, plan) in enumerate(zip(rows, plans)):
+                stem = c[18].replace("/", "-")
+                try:
+                    files = export_one(excel, sheet, plan, root, stem)
+                    for f in files:
+                        with (dest / f.name).open("xb") as target:
+                            target.write(f.read_bytes())
+                    if progress is not None:
+                        progress[0] = i + 1
+                except Exception as exc:
+                    for ext in (".pdf", ".xlsb"):
+                        with suppress(OSError):
+                            (dest / (stem + ext)).unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"{stem} — {exc}. Готово {i} из {len(rows)}. Папка {dest}"
+                    ) from exc
             return dest
-    finally:
-        pythoncom.CoUninitialize()
+        finally:
+            if book is not None:
+                with suppress(Exception):
+                    book.Close(False)
+            if excel is not None:
+                with suppress(Exception):
+                    excel.Quit()
+            sheet = book = excel = None
+            pythoncom.CoUninitialize()
 
 
 class Dialog(QDialog):
@@ -298,7 +460,7 @@ class Dialog(QDialog):
             self.grid = QTableWidget(len(row), 8)
             self.grid.setHorizontalHeaderLabels(
                 [
-                    "В PDF",
+                    "Экспорт",
                     "Строка",
                     "Заключение",
                     "Линия",
@@ -314,6 +476,7 @@ class Dialog(QDialog):
             for i, r in enumerate(row):
                 try:
                     data = prepare(r)
+                    report_cells(data)
                     note = data[20]
                 except ValueError as exc:
                     data = None
@@ -364,15 +527,13 @@ class Dialog(QDialog):
             self.special.setChecked(c[31] == "П")
             self.layout_main.addWidget(self.special)
         line(
-            "В окне Excel «Выделить нужные стыки» выделите мышью любую ячейку каждой нужной строки или протяните диапазон. Ctrl добавляет отдельные области. Нажмите ОК и подтвердите «Выполнено!»."
+            "Excel работает в фоне. Проверьте техкарту, условия контроля, распределение индикаций, решение и реквизиты до подписания."
         )
-        line(
-            "Проверьте техкарту, условия контроля, реквизиты и ФИО в полученном бланке. VBA может пересчитать число участков. Подписи программа не добавляет."
-        )
-        self.info = line(
-            "Требуется настольный Microsoft Excel с разрешённым запуском этой книги."
-        )
-        self.start = QPushButton("Выбрать папку и запустить макрос   •   XLSB + PDF")
+        self.info = line("Для экспорта требуется настольный Microsoft Excel.")
+        self.pick = QPushButton("Изменить папку сохранения")
+        self.pick.clicked.connect(self.pick_folder)
+        self.layout_main.addWidget(self.pick)
+        self.start = QPushButton("Сформировать XLSB и PDF")
         self.start.clicked.connect(self.launch)
         self.layout_main.addWidget(self.start)
         self.timer = QTimer(self)
@@ -396,72 +557,78 @@ class Dialog(QDialog):
         return rows
 
     def count_rows(self, *args):
-        n = len(self.chosen())
         self.title.setText(
-            f"К выгрузке {n} из {len(self.c)}   •   С ошибками {self.c.count(None)}   •   На листе Start строки со 2 по {n+1}"
-            if n
-            else "Нет выбранных строк для выгрузки"
+            f"Выбрано {len(self.chosen())} из {len(self.c)}   •   Строк с ошибками {self.c.count(None)}"
         )
 
+    def pick_folder(self):
+        prefs = QSettings()
+        folder = QFileDialog.getExistingDirectory(
+            self, "Папка для заключений", prefs.value("MacroRK/output", "")
+        )
+        if folder:
+            prefs.setValue("MacroRK/output", folder)
+            self.info.setText(folder)
+        return folder
+
     def launch(self):
-        if os.name != "nt":
-            self.info.setText("Запуск VBA доступен в Windows с Microsoft Excel.")
+        if self.job is not None:
             return
         try:
             rows = self.chosen()
             ensure_unique(rows)
+            for c in rows:
+                report_cells(c)
+            if sys.platform != "win32":
+                self.info.setText("Требуется Windows с Microsoft Excel.")
+                return
             src = template(self)
             if not src:
                 return
-            folder = QFileDialog.getExistingDirectory(self, "Куда сохранить заключение")
+            folder = QSettings().value("MacroRK/output", "")
+            if not folder or not Path(folder).is_dir():
+                folder = self.pick_folder()
             if not folder:
                 return
             self.sent = rows
+            self.progress = [0]
             self.pool = ThreadPoolExecutor(max_workers=1)
-            self.job = self.pool.submit(generate_many, src, folder, rows)
-            self.start.setEnabled(False)
-            self.special.setEnabled(False)
-            if self.grid is not None:
-                self.grid.setEnabled(False)
-            self.info.setText(
-                "В Excel выделите мышью нужные строки на листе Start. Не закрывайте Excel вручную."
-            )
+            self.job = self.pool.submit(generate_many, src, folder, rows, self.progress)
+            self.controls(False)
             self.timer.start(250)
+            self.poll()
         except Exception as exc:
             self.info.setText(str(exc))
 
+    def controls(self, enabled):
+        for w in (self.pick, self.start, self.special, self.grid):
+            if w is not None:
+                w.setEnabled(enabled)
+
     def poll(self):
+        if self.job is None:
+            return
         if not self.job.done():
+            self.info.setText(
+                f"Готово {self.progress[0]} из {len(self.sent)}. Формирование в Excel…"
+            )
             return
         self.timer.stop()
         job, self.job = self.job, None
         self.pool.shutdown(wait=False)
-        self.start.setEnabled(True)
-        self.special.setEnabled(True)
-        if self.grid is not None:
-            self.grid.setEnabled(True)
+        self.controls(True)
         try:
             dest = job.result()
         except Exception as exc:
-            self.info.setText(
-                "Excel не завершил экспорт. Проверьте доступность Excel и разрешение на запуск этой книги. "
-                + str(exc)
-            )
+            self.info.setText("Экспорт остановлен. " + str(exc))
             return
-        missed = [
-            c[18]
-            for c in self.sent
-            if not (dest / (c[18].replace("/", "-") + ".pdf")).is_file()
-        ]
-        self.info.setText(
-            f"Готово {len(self.sent)-len(missed)} из {len(self.sent)}. {dest}"
-        )
-        if missed:
-            QMessageBox.warning(
-                self, "Частичный выбор в Excel", "Не сформированы\n" + ", ".join(missed)
-            )
-        with suppress(OSError):
+        self.info.setText(f"Готово {len(self.sent)} заключений. {dest}")
+        self.start.setText("Сформировать ещё раз")
+        try:
             os.startfile(str(dest))
+        except OSError:
+            return
+        self.accept()
 
     def reject(self):
         if self.job is None:
@@ -477,4 +644,12 @@ class Dialog(QDialog):
 def show(parent, row):
     if row is None:
         raise ValueError("Выберите строку журнала")
-    Dialog(parent, row, [] if isinstance(row, list) else prepare(row)).exec()
+    dialog = Dialog(parent, row, [] if isinstance(row, list) else prepare(row))
+    manual = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+    if not manual and (dialog.grid is None or None not in dialog.c):
+        QTimer.singleShot(0, dialog, dialog.launch)
+    elif not manual:
+        dialog.info.setText(
+            "Есть ошибки в строках. Проверьте список и запустите экспорт доступных стыков."
+        )
+    dialog.exec()
