@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.8 VISION. Archive extension for the unchanged 1.5.0 viewer."""
+"""RedUsersLab 1.5.4.9 VISION. Archive extension for the unchanged 1.5.0 viewer."""
 
 import sys, os, re, math, hashlib, json, sqlite3, threading, tempfile, queue
 from pathlib import Path
@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 import DefectVision as engine
 
-VERSION = engine.VERSION = "1.5.4.8"
+VERSION = engine.VERSION = "1.5.4.9"
 APP_NAME = "RedUsersLab"
 PAGE_SIZE = 200
 time_now = engine.now
@@ -710,6 +710,8 @@ class ArchiveDialog(QDialog):
             b, "Сверить связи", lambda: self.start(refresh_matches, self.db_path)
         )
         self.export = button(b, "Экспорт XLSX", self.export_excel)
+        from MacroRK import show_history
+        self.history_button = button(b, "Реестр РК", lambda: show_history(self))
         self.stop = button(b, "Остановить", self.cancel.set)
         self.stats_label = QLabel()
         self.stats_label.setStyleSheet(
