@@ -1,5 +1,7 @@
-"""RedUsersLab 1.5.5.1 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.5.2 — raw GV profiles, region contrast and display filters."""
 
+import threading
+import weakref
 import csv
 import hashlib
 import json
@@ -47,7 +49,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.1"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.2"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -60,6 +62,7 @@ FILTERS = [
     "VISION PRO · A (прежний)",
     "VISION PRO · B",
     "AI VISION · D (эксп.)",
+    "VISION HYBRID",
 ]
 COLORS = ("#47dfcf", "#ffbf69")
 CENTER = Qt.AlignmentFlag.AlignCenter
@@ -211,7 +214,49 @@ def weld_view(raw, photo, limits, settings, base, mode, strength):
     return result
 
 
+HYBRID = 10
+HYBRID_DEFAULTS = (120, 125)
+
+
+def hybrid_values(fr):
+    def read(key, default):
+        value = fr.get(key, default)
+        return value if type(value) is int and 0 <= value <= 150 else default
+    return (read("hybrid_long", HYBRID_DEFAULTS[0]),
+            read("hybrid_fine", HYBRID_DEFAULTS[1]))
+
+
+class HybridCache:
+    """One read-only exposure per viewer. Never written to the frame record."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entry = None
+
+    def layers(self, strength, raw, photo, limits, settings, window=None):
+        opts = {k:v for k,v in settings.items()
+                if k not in ("hybrid_long", "hybrid_fine", "_hybrid_cache")}
+        key = (photo, tuple(limits), opts, tuple(window or ()), strength)
+        with self.lock:
+            if self.entry is not None and not raw.flags.writeable:
+                ref, old, layers = self.entry
+                if ref() is raw and old == key:
+                    return layers
+                del layers
+            self.entry = None
+            base = dv.process_image(raw, photo, limits, opts, window)
+            overview = weld_view(raw, photo, limits, opts, base, 4, strength)
+            layers = VisionPreview.hybrid_layers(
+                raw, photo, base, overview, strength / 100.0, opts.get("negative", False))
+            if not raw.flags.writeable and raw.size <= 16_000_000:
+                self.entry = weakref.ref(raw), key, layers
+            return layers
+
+
 def render_filtered(mode, strength, *args):
+    if mode == HYBRID and strength:
+        cache = args[3].get("_hybrid_cache") or HybridCache()
+        return VisionPreview.mix_hybrid(cache.layers(strength, *args),
+                                        *hybrid_values(args[3]))
     base = dv.process_image(*args)
     if mode == 9:
         return VisionPreview.ai_vision(args[0], args[1], base, strength / 100.0,
@@ -1314,7 +1359,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.5.1 · VISION PRO · Industrial Digital Radiography"
+            "RedUsersLab 1.5.5.2 · VISION HYBRID · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1534,7 +1579,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.1 VISION PRO</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.2 VISION HYBRID</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1832,6 +1877,36 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         row_pro.addWidget(self.ai_vision_button)
         row_pro.addWidget(self.split_button)
         proc.insertLayout(3, row_pro)
+        self.hybrid_cache = HybridCache()
+        quick = QHBoxLayout()
+        self.hybrid_button = self.button("HYBRID", self.hybrid_preset)
+        self.hybrid_button.setStyleSheet("background:#12645c;color:white;font-weight:bold")
+        self.hybrid_button.setToolTip("PRO 65 %. Сброс окна GV. Сохранить настройки ползунков кадра.")
+        self.overview_button = self.button("Шов · обзор", lambda: self.select_focus(4))
+        quick.addWidget(self.hybrid_button)
+        quick.addWidget(self.overview_button)
+        proc.insertLayout(4, quick)
+        self.hybrid_box = QWidget()
+        box = QVBoxLayout(self.hybrid_box)
+        box.setContentsMargins(2, 0, 2, 0)
+        box.setSpacing(3)
+        self.hybrid_controls = []
+        for label, default in zip(("Протяжённые", "Мелкие детали"), HYBRID_DEFAULTS):
+            row = QHBoxLayout()
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(0, 150)
+            slider.setSingleStep(5)
+            slider.setValue(default)
+            value = QLabel(f"{default} %")
+            value.setMinimumWidth(44)
+            row.addWidget(QLabel(label))
+            row.addWidget(slider, 1)
+            row.addWidget(value)
+            box.addLayout(row)
+            self.hybrid_controls.append((slider, value))
+            slider.valueChanged.connect(self.filter_changed)
+        box.addWidget(self.button("Сбросить на 120 / 125", self.reset_hybrid))
+        proc.insertWidget(7, self.hybrid_box)
         self.review = Review(self, head, icon)
         self.ai_button = self.button("AI · Центр", self.open_ai)
         self.ai_button.setToolTip("Статистика и выборки по архиву · Ctrl+Shift+A")
@@ -1882,6 +1957,26 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         if hasattr(self, "split_button"):
             self.split_button.setChecked(False)
         super().toggle_compare()
+
+    def hybrid_preset(self):
+        if self.raw is None:
+            return
+        self.apply_profile("PRO")
+        self.quiet_button.setChecked(False)
+        self.strength.setValue(65)
+        self.filter_mode.setCurrentIndex(HYBRID)
+        self.view.setFocus()
+
+    def set_hybrid_values(self, values):
+        for (slider, label), value in zip(self.hybrid_controls, values):
+            old = slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(old)
+            label.setText(f"{value} %")
+
+    def reset_hybrid(self):
+        self.set_hybrid_values(HYBRID_DEFAULTS)
+        self.filter_changed()
 
     def pro_preset(self):
         if self.raw is None:
@@ -2272,7 +2367,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         keys = ("mode", "gamma", "shift", "width", "sharp", "noise", "local")
         for frame in self.record["frames"]:
             frame["settings"].update(zip(keys, dv.PROFILES["PRO"]))
-            frame.update(gv_filter=8, gv_last_mode=8, gv_strength=65)
+            frame.update(gv_filter=HYBRID, gv_last_mode=HYBRID, gv_strength=65,
+                         hybrid_long=120, hybrid_fine=125)
 
     def select_file(self, *args):
         self.cancel_pick()
@@ -2312,6 +2408,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             else:
                 control.setValue(value)
             control.blockSignals(False)
+        if hasattr(self, "hybrid_controls"):
+            self.set_hybrid_values(hybrid_values(fr or {}))
         self.amount.setText(f"{self.strength.value()} %")
         self.strength.setEnabled(self.filter_mode.currentIndex() > 0)
         self.sync_focus()
@@ -2510,6 +2608,10 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         ready = self.raw is not None and self.current_record() is not None
         mode = self.filter_mode.currentIndex()
         self.sync_quiet()
+        if hasattr(self, "hybrid_box"):
+            self.hybrid_box.setVisible(ready and mode == HYBRID)
+            self.hybrid_button.setEnabled(ready)
+            self.overview_button.setEnabled(ready)
         self.focus_mode.setEnabled(ready)
         self.focus_mode.setCurrentIndex(mode)
         self.focus_power.blockSignals(True)
@@ -2549,6 +2651,10 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             return
         fr["gv_filter"] = self.filter_mode.currentIndex()
         fr["gv_strength"] = self.strength.value()
+        if fr["gv_filter"] == HYBRID:
+            for key, (slider, label) in zip(("hybrid_long", "hybrid_fine"), self.hybrid_controls):
+                fr[key] = slider.value()
+                label.setText(f"{fr[key]} %")
         self.strength.setEnabled(bool(fr["gv_filter"]))
         self.amount.setText(f"{fr['gv_strength']} %")
         if fr["gv_filter"]:
@@ -2561,6 +2667,11 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             fr = self.current_record() or {}
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
+            if mode == HYBRID:
+                long_gain, fine_gain = hybrid_values(fr)
+                opts = dict(arguments[3], hybrid_long=long_gain, hybrid_fine=fine_gain,
+                            _hybrid_cache=self.hybrid_cache)
+                arguments = (*arguments[:3], opts, *arguments[4:])
             if self.inside_only.isChecked() and self.weld_button.isChecked():
                 arguments = (
                     self.original,
@@ -2589,6 +2700,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             if mode in range(1, len(FILTERS)) and strength:
                 self.title_label.setText(
                     self.title_label.text() + f"  ·  {FILTERS[mode]} {strength}%"
+                    + ("  ·  %d / %d" % hybrid_values(fr) if mode == HYBRID else "")
                 )
 
             if fr.get("quiet_on"):
@@ -2653,6 +2765,10 @@ def main():
             sample = np.arange(4096, dtype=np.uint16).reshape(64, 64)
             a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
             ai_frame = VisionPreview.ai_vision(sample, "MONOCHROME1", a)
+            hybrid = render_filtered(HYBRID, 65, sample, "MONOCHROME1",
+                                     dv.robust_limits(sample), dict(dv.DEFAULT_SETTINGS), None)
+            if hybrid.shape != a.shape or hybrid.dtype != np.uint8:
+                raise RuntimeError("HYBRID smoke test failed")
             if ai_frame.shape != a.shape or ai_frame.dtype != np.uint8:
                 raise RuntimeError("AI VISION smoke test failed")
             if b.shape != a.shape or b.dtype != np.uint8 or not w.close():
