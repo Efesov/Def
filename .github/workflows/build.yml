@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.5.4 SMART POROSITY Windows x64
+name: Build RedUsersLab 1.5.5.5 SMART ROOT Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "SmartPorosity.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "SmartPorosity.py", "SmartRoot20.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py SmartWeld.py WeldTools.py SmartPorosity.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py SmartWeld.py WeldTools.py SmartPorosity.py SmartRoot20.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.5.4' and hasattr(GVTools, 'Review')"
+        run: python -c "import SmartRoot20, PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert callable(getattr(AICenter,'collect',None)), 'Replace AICenter.py with the complete version'; assert GVTools.VERSION == '1.5.5.5' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -218,6 +218,39 @@ jobs:
               assert len(values)==3 and values[1][9]=="F04" and len(values[0])==27
               assert excel.read_bytes()==before
           print("SQLite and Excel checks passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test SMART ROOT 2.0
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          @'
+          from pathlib import Path
+          import tempfile
+          import numpy as np
+          import GVTools as gv
+          import SmartRoot20 as sr
+          from PySide6.QtWidgets import QApplication
+          app = QApplication([])
+          app.setApplicationName("SmartRootUITest")
+          w=gv.RedUsersLab153()
+          assert w.root_button.text()=="SMART ROOT"
+          assert callable(gv.AICenter.collect)
+          raw=np.zeros((1000,2536),np.uint16)
+          raw[450:550]=15000
+          raw.setflags(write=False)
+          image,points,tracked,reason=sr.inspect_frame(raw,"MONOCHROME1")
+          assert image.shape==raw.shape and image.dtype==np.uint8
+          assert np.isfinite(sr.scores(np.zeros((1,14)))).all()
+          with tempfile.TemporaryDirectory() as folder:
+              file=Path(folder)/"labels.json"
+              rows=[dict(sha="a"*64,file="fixture",code="Fa",frame=1,xyxy=[1,2,10,20])]
+              sr.write_labels(file,rows)
+              assert sr.read_labels(file)==rows
+          assert w.close()
+          print("SMART ROOT checks passed.")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -670,7 +703,7 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.5.4"}
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.5.5"}
               assert MacroRK.VERSION=="1.5.4.9" and hasattr(MacroRK.ReportHistory,"release_preview")
               first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
               assert len(first["preview_sha256"])==64
@@ -752,7 +785,7 @@ jobs:
           --name RedUsersLab --icon RedUsersLab.ico --add-data "RedUsersLab.ico;." --contents-directory _internal %RK_OPTION%
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=SmartPorosity --hidden-import=WeldTools --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=SmartRoot20 --hidden-import=SmartPorosity --hidden-import=WeldTools --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
@@ -773,7 +806,8 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.5.4 | Industrial Digital Radiography
+          SMART ROOT 2.0 experimental Fa review: Ctrl+Alt+R, 2536 x 1000 DCM only.
+          RedUsersLab 1.5.5.5 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -793,7 +827,7 @@ jobs:
           Ctrl+Alt+V applies PRO + VISION at 65 percent. H uses a calibrated ruler.
           New cards use VISION HYBRID 65%, broad 120, fine 125. Existing modes are retained. Ctrl+B toggles the draggable comparison.
           Ctrl+E toggles display enhancement. Verify with original (hold Space).
-          Display filters may amplify noise and create halos. No AI detection.
+          Display filters may amplify noise and create halos.
           Ctrl+J opens the archive. XLSX import is read-only.
           Ctrl+Shift+J imports linked journal data into empty fields.
           Ctrl+P runs the RK macro for the linked journal entry. Excel for Windows is required.
@@ -801,7 +835,7 @@ jobs:
           Ctrl+M toggles measurement labels.
           The database is in local user data. Back up records separately.
           Image interpretation, calibration and measurements require independent validation.
-          AI VISION includes an experimental display-only MLP. No defect classifier is included.
+          AI VISION includes an experimental display-only MLP. SMART ROOT suggests possible Fa locations for manual review.
           "@ | Set-Content "$root\README.txt" -Encoding UTF8
           "Reserved for validated local ONNX models." | Set-Content "$root\Models\README.txt"
           "Reserved for journal and report templates." | Set-Content "$root\Templates\README.txt"
@@ -818,7 +852,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.5.4-SMART-POROSITY-Windows-x64
+          name: RedUsersLab-1.5.5.5-SMART-ROOT-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
