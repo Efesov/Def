@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.5.6 VISION CLEAN Windows x64
+name: Build RedUsersLab 1.5.6.0 SMART MAX Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "SmartPorosity.py", "SmartRoot20.py", "VisionClean.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "SmartMax.py", "ReportDraft.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "SmartPorosity.py", "SmartRoot20.py", "VisionClean.py", "SmartRead.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py SmartWeld.py WeldTools.py SmartPorosity.py SmartRoot20.py VisionClean.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py SmartMax.py ReportDraft.py WeldRegion.py SmartWeld.py WeldTools.py SmartPorosity.py SmartRoot20.py VisionClean.py SmartRead.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,15 +40,20 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import VisionClean, SmartRoot20, PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert callable(getattr(AICenter,'collect',None)), 'Replace AICenter.py with the complete version'; assert GVTools.VERSION == '1.5.5.6' and hasattr(GVTools, 'Review')"
+        run: python -c "import SmartMax, ReportDraft, SmartRead, VisionClean, SmartRoot20, PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert callable(getattr(AICenter,'collect',None)), 'Replace AICenter.py with the complete version'; assert GVTools.VERSION == '1.5.6.0' and hasattr(GVTools, 'Review')"
 
-      - name: Test VISION CLEAN models and MAX
+      - name: Test VISION CLEAN PRO models and MAX
         shell: pwsh
         run: |
           @'
           import numpy as np
           import GVTools as gv, VisionClean as vc
           sample = np.random.default_rng(42).integers(1000,40000,(337,651),dtype=np.uint16)
+          import SmartRead as sr
+          assert sr.fields("TPI-PK-8927 | 123-4001-PRP S51")==["8927","123-4001-PRP","S51"]
+          assert sr.fields("125-0801-HY F 17 TPI-PK-2417")==["2417","125-0801-HY","F17"]
+          assert sr.coordinate((50,20),(0,0),(100,0),900,800)==(850.,1.)
+          assert sr.ticks(np.zeros((500,600),np.uint8))==[]
           saved = sample.copy()
           sample.setflags(write=False)
           settings = dict(gv.dv.DEFAULT_SETTINGS, _vision_cache=vc.FrameCache())
@@ -61,10 +66,10 @@ jobs:
               np.testing.assert_array_equal(gv.render_filtered(m,100,*args),255-v)
               settings['negative']=False
               outputs.append(v.tobytes())
-          assert len(set(outputs))==5
+          assert len(set(outputs))==6
           np.testing.assert_array_equal(saved,sample)
           np.testing.assert_array_equal(vc.max_lut(vc.values({})),np.arange(256))
-          print("VISION CLEAN CPU inference, MAX and raw integrity passed.")
+          print("VISION CLEAN PRO CPU inference, MAX and raw integrity passed.")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -527,8 +532,8 @@ jobs:
               assert gv.contrast(a,(1,0,0))==(8,None)
               baseline = window.raw.copy()
               import VisionClean as vc
-              assert gv.HYBRID==10 and vc.MAX==11 and len(vc.CLEAN)==4
-              assert len(window.clean_button.menu().actions())==4
+              assert gv.HYBRID==10 and vc.MAX==11 and len(vc.CLEAN)==5
+              assert len(window.clean_button.menu().actions())==5
               window.max_button.click()
               assert window.filter_mode.currentIndex()==11 and not window.max_box.isHidden()
               assert [a.value() for a,b in window.max_controls]==[127,1992,14929]
@@ -747,7 +752,7 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.5.6"}
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.6.0"}
               assert MacroRK.VERSION=="1.5.4.9" and hasattr(MacroRK.ReportHistory,"release_preview")
               first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
               assert len(first["preview_sha256"])==64
@@ -758,6 +763,23 @@ jobs:
               assert not list(log.parent.glob("*.progress.json"))
               values = ["1","test","19.12.2026","D","L-F01","L","M","EE23","I","F01","33x4","33,42","4,55","33,42","4,55","joint","weld","ok","TPI-PK-9880","","1)Aa0,3<;;","2","","","",""]
               record = dict(row_number=2,report=values[18],joint=values[9],original_row=json.dumps(values))
+              import ReportDraft
+              source_copy = record.copy()
+              test_card = dict(type=next(x for x in cards.TYPES if x.split()[0]=="Aa"),
+                               interval=[0,0],count=1,size="0,6",location=1,mark="<",exposure=1)
+              sample_record = {"frames":[{"defect_cards":[test_card]},{}]}
+              report, prepared = ReportDraft.report_copy(record,sample_record,"Годен")
+              assert prepared[20]=="1)Aa0,6<;;" and record==source_copy
+              assert report["result"]=="Годен" and report["defects"]==prepared[20]
+              assert MacroRK.report_cells(prepared)[1]["M21"].startswith("Aa0,6")
+              for invalid in [dict(frames=sample_record["frames"][:1]),dict(frames=[{"defect_cards":[dict(test_card,mark=">")]},{}])]:
+                  try:
+                      ReportDraft.report_copy(record,invalid,"Годен")
+                  except ValueError:
+                      pass
+                  else:
+                      raise AssertionError("Invalid card report accepted")
+              assert gv.FILTERS[17:]==["SMART MAX 01","SMART MAX 02"]
               mapped = MacroRK.prepare(record)
               assert mapped[11]==33.42 and mapped[21]==2 and mapped[20]==values[20]
               dialog=MacroRK.Dialog(window,record,mapped)
@@ -829,7 +851,7 @@ jobs:
           --name RedUsersLab --icon RedUsersLab.ico --add-data "RedUsersLab.ico;." --contents-directory _internal %RK_OPTION%
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=VisionClean --hidden-import=SmartRoot20 --hidden-import=SmartPorosity --hidden-import=WeldTools --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=SmartMax --hidden-import=ReportDraft --hidden-import=SmartRead --hidden-import=VisionClean --hidden-import=SmartRoot20 --hidden-import=SmartPorosity --hidden-import=WeldTools --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
@@ -851,10 +873,11 @@ jobs:
           }
           @"
           SMART ROOT 2.0 experimental Fa review: Ctrl+Alt+R, 2536 x 1000 DCM only.
-          VISION CLEAN: Balance, Accent, Soft and Focus use local CPU networks.
+          VISION CLEAN PRO: Balance, Accent, Soft, Focus and Details use local CPU networks.
           MAX uses separate controls (127, 1992, 14929). All profiles retains old MAX.
+          SMART READ: optional local Tesseract OCR with eng. Confirm all ruler anchors.
           Compare with the original. Filters may hide or amplify indications.
-          RedUsersLab 1.5.5.6 | Industrial Digital Radiography
+          RedUsersLab 1.5.6.0 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -877,6 +900,8 @@ jobs:
           Display filters may amplify noise and create halos.
           Ctrl+J opens the archive. XLSX import is read-only.
           Ctrl+Shift+J imports linked journal data into empty fields.
+          Ctrl+Shift+P previews a separate report from all defect cards. Original Excel stays unchanged.
+          SMART MAX 01 and 02 are experimental display modes. Verify against original data.
           Ctrl+P runs the RK macro for the linked journal entry. Excel for Windows is required.
           In Excel select Start!S2. Check both XLSB and PDF before use.
           Ctrl+M toggles measurement labels.
@@ -899,7 +924,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.5.6-VISION-CLEAN-Windows-x64
+          name: RedUsersLab-1.5.6.0-SMART-MAX-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
