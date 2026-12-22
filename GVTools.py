@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.5.5 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.5.6 — raw GV profiles, region contrast and display filters."""
 
 import threading
 import weakref
@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtWidgets import QMessageBox, QInputDialog
 import VisionPreview
+import VisionClean as clean
 import AICenter
 import SmartRoot20
 if __name__ == "__main__":
@@ -55,7 +56,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.5"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.6"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -69,6 +70,7 @@ FILTERS = [
     "VISION PRO · B",
     "AI VISION · D (эксп.)",
     "VISION HYBRID",
+    *clean.NAMES,
 ]
 COLORS = ("#47dfcf", "#ffbf69")
 CENTER = Qt.AlignmentFlag.AlignCenter
@@ -272,6 +274,24 @@ class HybridCache:
 
 
 def render_filtered(mode, strength, *args):
+    if strength and (mode == clean.MAX or mode in clean.CLEAN):
+        raw, photo, limits, settings, *tail = args
+        window = tail[0] if tail else None
+        opts = {k: settings[k] for k in dv.DEFAULT_SETTINGS if k in settings}
+        opts["negative"] = False
+        key = () if mode == clean.MAX else (
+            tuple(limits), tuple(window or ()), tuple(sorted(opts.items()))
+        )
+
+        def overview():
+            if mode == clean.MAX:
+                return smart_overview(raw, photo)
+            return render_filtered(4, 65, raw, photo, limits, opts, window)
+
+        return clean.render(
+            raw, photo, mode, strength, settings, overview,
+            lambda: dv.process_image(*args), key,
+        )
     if mode == HYBRID and strength:
         cache = args[3].get("_hybrid_cache") or HybridCache()
         return VisionPreview.mix_hybrid(
@@ -1618,7 +1638,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.5.5 · SMART ROOT · Industrial Digital Radiography"
+            "RedUsersLab 1.5.5.6 · VISION CLEAN · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1838,7 +1858,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.5 SMART ROOT</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.6 VISION CLEAN</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -2136,7 +2156,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         )
         self.split_button.toggled.connect(self.toggle_divider)
         row_pro.addWidget(self.pro_button)
-        self.ai_vision_button = self.button("AI VISION", self.ai_preset)
+        self.ai_vision_button = self.button("AI VISION D", self.ai_preset)
         self.ai_vision_button.setStyleSheet("color:#ccbcff;border:1px solid #736995")
         self.ai_vision_button.setToolTip(
             "D · Экспериментальная локальная сеть, 65 %. Может изменить контуры. "
@@ -2179,6 +2199,46 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             slider.valueChanged.connect(self.filter_changed)
         box.addWidget(self.button("Сбросить на 120 / 125", self.reset_hybrid))
         proc.insertWidget(7, self.hybrid_box)
+        self.vision_cache = clean.FrameCache()
+        self.max_box = QWidget()
+        form = QVBoxLayout(self.max_box)
+        form.setContentsMargins(2, 0, 2, 0)
+        form.setSpacing(3)
+        self.max_controls = []
+        for key, title, low, high, default in clean.PARAMS:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(title))
+            row.addStretch()
+            spin = QSpinBox()
+            spin.setRange(low, high)
+            spin.setValue(default)
+            spin.setKeyboardTracking(False)
+            row.addWidget(spin)
+            row.addWidget(QLabel(f"/ {high}"))
+            form.addLayout(row)
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(low, high)
+            slider.setValue(default)
+            slider.valueChanged.connect(spin.setValue)
+            spin.valueChanged.connect(slider.setValue)
+            slider.valueChanged.connect(self.max_changed)
+            self.max_controls.append((slider, spin))
+            form.addWidget(slider)
+        form.addWidget(self.button("Сброс MAX · 127 / 1992 / 14929", self.reset_max))
+        proc.insertWidget(7, self.max_box)
+        row_clean = QHBoxLayout()
+        row_clean.setSpacing(4)
+        self.max_button = self.button("MAX", lambda: self.lab_preset(clean.MAX))
+        self.max_button.setToolTip("Новое выравнивание MAX. Прежний MAX доступен в меню «Все профили».")
+        self.clean_button = group("CLEAN", [
+            (FILTERS[m], lambda n=m: self.lab_preset(n)) for m in clean.CLEAN
+        ])
+        self.clean_button.setStyleSheet("background:#12645c;color:white;font-weight:bold")
+        self.clean_button.setToolTip("Три локальные сети. Сброс окна GV и профиля к PRO. Проверяйте по оригиналу.")
+        self.clean_button.setObjectName("cleanMenu")
+        row_clean.addWidget(self.max_button)
+        row_clean.addWidget(self.clean_button, 1)
+        proc.insertLayout(5, row_clean)
         self.review = Review(self, head, icon)
         self.ai_button = self.button("AI · Центр", self.open_ai)
         self.ai_button.setToolTip("Статистика и выборки по архиву · Ctrl+Shift+A")
@@ -2238,6 +2298,34 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         if hasattr(self, "split_button"):
             self.split_button.setChecked(False)
         super().toggle_compare()
+
+    def lab_preset(self, mode):
+        if self.raw is None or self.current_record() is None:
+            return
+        self.apply_profile("PRO")
+        self.quiet_button.setChecked(False)
+        self.strength.setValue(100)
+        self.filter_mode.setCurrentIndex(mode)
+        self.view.setFocus()
+
+    def set_max_values(self, values):
+        for (slider, spin), value in zip(self.max_controls, values):
+            old = slider.blockSignals(True)
+            slider.setValue(value)
+            spin.setValue(value)
+            slider.blockSignals(old)
+
+    def max_changed(self, *_):
+        fr = self.current_record()
+        if self.raw is None or fr is None or self.filter_mode.currentIndex() != clean.MAX:
+            return
+        for param, (slider, _) in zip(clean.PARAMS, self.max_controls):
+            fr[param[0]] = slider.value()
+        self.queue_render()
+
+    def reset_max(self):
+        self.set_max_values(clean.values({}))
+        self.max_changed()
 
     def hybrid_preset(self):
         if self.raw is None:
@@ -2749,6 +2837,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             else:
                 control.setValue(value)
             control.blockSignals(False)
+        if hasattr(self, "max_controls"):
+            self.set_max_values(clean.values(fr or {}))
         if hasattr(self, "hybrid_controls"):
             self.set_hybrid_values(hybrid_values(fr or {}))
         self.amount.setText(f"{self.strength.value()} %")
@@ -2953,6 +3043,15 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             self.hybrid_box.setVisible(ready and mode == HYBRID)
             self.hybrid_button.setEnabled(ready)
             self.overview_button.setEnabled(ready)
+        if hasattr(self, "clean_button"):
+            self.max_button.setEnabled(ready)
+            self.clean_button.setEnabled(ready)
+            self.max_box.setVisible(ready and mode == clean.MAX)
+            full_max = ready and mode == clean.MAX and self.strength.value() == 100
+            self.mode.setEnabled(not full_max)
+            for pair in self.controls.values():
+                for widget in pair:
+                    widget.setEnabled(not full_max)
         self.focus_mode.setEnabled(ready)
         self.focus_mode.setCurrentIndex(mode)
         self.focus_power.blockSignals(True)
@@ -2981,6 +3080,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         )
 
     def apply_profile(self, name):
+        if hasattr(self, "filter_mode") and self.filter_mode.currentIndex() >= clean.MAX:
+            self.filter_mode.setCurrentIndex(0)
         if name == "Оригинал" and hasattr(self, "filter_mode"):
             self.filter_mode.setCurrentIndex(0)
             self.quiet_button.setChecked(False)
@@ -3010,6 +3111,11 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             fr = self.current_record() or {}
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
+            if mode == clean.MAX or mode in clean.CLEAN:
+                opts = dict(arguments[3], _vision_cache=self.vision_cache)
+                if mode == clean.MAX:
+                    opts.update({item[0]: value for item, value in zip(clean.PARAMS, clean.values(fr))})
+                arguments = (*arguments[:3], opts, *arguments[4:])
             if mode == HYBRID:
                 long_gain, fine_gain = hybrid_values(fr)
                 opts = dict(
@@ -3117,6 +3223,13 @@ def main():
                 import pythoncom
                 from win32com.client import DispatchEx
             sample = np.arange(4096, dtype=np.uint16).reshape(64, 64)
+            sample.setflags(write=False)
+            options = dict(dv.DEFAULT_SETTINGS, _vision_cache=clean.FrameCache())
+            for mode in (clean.MAX, *clean.CLEAN):
+                result = render_filtered(mode, 100, sample, "MONOCHROME1",
+                                         dv.robust_limits(sample), options, None)
+                if result.shape != sample.shape or result.dtype != np.uint8 or not np.ptp(result):
+                    raise RuntimeError(f"VISION CLEAN startup failed for {mode}")
             a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
             ai_frame = VisionPreview.ai_vision(sample, "MONOCHROME1", a)
             hybrid = render_filtered(
