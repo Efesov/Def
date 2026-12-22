@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.5.4 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.5.5 — raw GV profiles, region contrast and display filters."""
 
 import threading
 import weakref
@@ -42,6 +42,9 @@ from PySide6.QtWidgets import (
 from PySide6.QtWidgets import QMessageBox, QInputDialog
 import VisionPreview
 import AICenter
+import SmartRoot20
+if __name__ == "__main__":
+    sys.modules["GVTools"] = sys.modules[__name__]
 from PySide6.QtCore import QTimer
 import WeldRegion
 import SmartWeld
@@ -52,7 +55,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.4"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.5"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -1615,7 +1618,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.5.4 · SMART POROSITY · Industrial Digital Radiography"
+            "RedUsersLab 1.5.5.5 · SMART ROOT · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1835,7 +1838,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.4 SMART POROSITY</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.5 SMART ROOT</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -2183,6 +2186,13 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             "color:#66e2c6;background:#173334;border:1px solid #296661"
         )
         head.insertWidget(head.indexOf(self.review.toggle) + 1, self.ai_button)
+        self.root_button = self.button("SMART ROOT", lambda: SmartRoot20.launch(self))
+        self.root_button.setToolTip("Экспериментальный поиск Fa и разметка DCM · Ctrl+Alt+R")
+        self.root_button.setStyleSheet(self.ai_button.styleSheet())
+        head.insertWidget(head.indexOf(self.ai_button)+1, self.root_button)
+        root_key = QShortcut(QKeySequence("Ctrl+Alt+R"), self)
+        root_key.activated.connect(self.root_button.click)
+        self.shortcuts.append(root_key)
         ai_key = QShortcut(QKeySequence("Ctrl+Shift+A"), self)
         ai_key.activated.connect(self.open_ai)
         self.shortcuts.append(ai_key)
@@ -3081,6 +3091,8 @@ def main():
             app.setApplicationName("VisionSmoke_" + Path(folder).name)
             app.setOrganizationName("RedUsersLabTests")
             w = RedUsersLab153()
+            if w.root_button.text()!="SMART ROOT" or not np.isfinite(SmartRoot20.scores(np.zeros((1,14)))).all():
+                raise RuntimeError("SMART ROOT startup failed")
             w.show()
             app.processEvents()
             import time
