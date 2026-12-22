@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.4.9 VISION. Archive extension for the unchanged 1.5.0 viewer."""
+"""RedUsersLab 1.5.5.4 · исправление ручной привязки DCM. Archive extension for the unchanged 1.5.0 viewer."""
 
 import sys, os, re, math, hashlib, json, sqlite3, threading, tempfile, queue
 from pathlib import Path
@@ -439,6 +439,19 @@ def scan_archive(db_path, folder, progress, cancel):
         raise ValueError("Нет доступных DCM. Индекс сохранён.")
     with closing(database_connect(db_path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
+        # Keep explicitly confirmed external files unless missing or modified.
+        for saved in db.execute(
+            "SELECT f.* FROM files f JOIN links l ON f.path=l.path "
+            "WHERE l.confirmed IS NOT NULL AND l.size=f.size AND l.mtime=f.mtime"
+        ):
+            key = saved["path"]
+            if key in records or not key.lower().endswith(".dcm"):
+                continue
+            try:
+                if engine.file_stamp(key) == (saved["size"], saved["mtime"]):
+                    records[key] = tuple(saved)
+            except FileNotFoundError:
+                continue
         db.execute("DELETE FROM files")
         rows = list(records.values())
         for i in range(0, len(rows), 500):
@@ -788,6 +801,7 @@ class ArchiveDialog(QDialog):
             button(b, "Макрос РК", self.run_rk),
             button(b, "Подтвердить соответствие", lambda: self.link(False)),
             button(b, "Связать вручную", lambda: self.link(True)),
+            button(b, "С открытым DCM", lambda: self.link(True, current=True)),
             button(b, "Удалить связь", self.unlink),
             button(
                 b,
@@ -1128,24 +1142,50 @@ U: {r['defects']}
 DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
             )
 
-    def candidate(self, r, manual=False):
+    def candidate(self, r, manual=False, current=False):
         if manual:
-            path, _ = QFileDialog.getOpenFileName(
-                self,
-                "Выберите DCM",
-                read_setting(self.db, "archive_folder"),
-                "DCM (*.dcm *.dcM *.dCm *.dCM *.Dcm *.DcM *.DCm *.DCM)",
-            )
-            if not path:
-                return
-            rows = self.db.execute(
-                "SELECT * FROM files WHERE path=?", (normalized_path(path),)
-            ).fetchall()
-        else:
-            rows = self.db.execute(
-                "SELECT * FROM files WHERE report_key=? AND report_key<>'' ORDER BY name",
-                (r["report_key"],),
-            ).fetchall()
+            if current:
+                viewer = self.parent()
+                path = getattr(viewer, "path", None)
+                if not path or getattr(viewer, "raw", None) is None:
+                    raise ValueError("Откройте DCM и дождитесь появления изображения.")
+                engine.verify_source(path, viewer.stamp)
+            else:
+                path, _ = QFileDialog.getOpenFileName(
+                    self, "Выберите DCM", read_setting(self.db, "archive_folder"),
+                    "DCM (*.dcm *.dcM *.dCm *.dCM *.Dcm *.DcM *.DCm *.DCM)",
+                )
+                if not path:
+                    return
+            src = Path(path).resolve(strict=True)
+            if src.suffix.lower() != ".dcm" or not src.is_file():
+                raise ValueError("Требуется файл .DCM")
+            size, mtime = engine.file_stamp(src)
+            if current and (size, mtime) != viewer.stamp:
+                raise ValueError("Снимок изменён. Откройте его заново.")
+            path = normalized_path(src)
+            f = dict(path=path, name=src.name, report_key=file_report_key(src.stem),
+                     size=size, mtime=mtime, search_text=normalize_text(src.name))
+            # Inspect before the prompt. No changes to the archive on cancellation.
+            with closing(sqlite3.connect(":memory:")) as tmp:
+                tmp.execute("CREATE TABLE archive_meta(path PRIMARY KEY,size,mtime,frames,acquired)")
+                n, day = archive_metadata(tmp, f)
+            engine.verify_source(path, (size,mtime))
+            problems = []
+            if not f["report_key"] or f["report_key"] != r["report_key"]:
+                problems.append("Номер в имени не распознан или отличается.")
+            if day and r["control_date"] and day != r["control_date"]:
+                problems.append("Различаются даты.")
+            if r["exposures"] and str(n) != str(r["exposures"]):
+                problems.append("Различается число экспозиций.")
+            f.update(frames=n, acquired=day,
+                     message=f"DCM от {day or '—'} · экспозиций {n} · в журнале {r['exposures'] or '—'}\n"
+                     + ("ВНИМАНИЕ! " + " ".join(problems) + "\n" if problems else ""))
+            return f
+        rows = self.db.execute(
+            "SELECT * FROM files WHERE report_key=? AND report_key<>'' ORDER BY name",
+            (r["report_key"],),
+        ).fetchall()
         if not rows:
             raise ValueError(
                 "Нет совпадения в индексе. Проверьте папку или выберите файл вручную."
@@ -1159,8 +1199,10 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
         if ok:
             return choices[path]
 
-    def link(self, manual):
+    def link(self, manual, current=False):
         r = self.selected()
+        if self.mode.currentIndex() or not r:
+            raise ValueError("Выберите одну строку журнала.")
         if r["journal_count"] > 1:
             same = self.db.execute(
                 "SELECT row_number,line,joint FROM journal WHERE report_key=? ORDER BY row_number",
@@ -1174,7 +1216,7 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
                 f"Повтор номера {r['report']} в журнале.\n{items}\nСверьте маркировку. Продолжить со строкой {r['row_number']}?",
             ):
                 return
-        f = self.candidate(r, manual)
+        f = self.candidate(r, manual, current)
         if not f:
             return
         if not ask(
@@ -1182,7 +1224,7 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
             f"""Заключение {r['report']} от {r['control_date']}
 Линия {r['line']}   Стык {r['joint']}
 Файл {f['path']}
-Сверьте номер, линию и стык с маркировкой на снимке.
+{f["message"] if manual else ""}Сверьте номер, линию и стык с маркировкой на снимке.
 Прежняя связь: {r['linked_path'] or 'нет'}
 Вы проверили снимок и подтверждаете соответствие?""",
         ):
@@ -1190,6 +1232,17 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             engine.verify_source(f["path"], (f["size"], f["mtime"]))
+            if manual:
+                previous = self.db.execute("SELECT path FROM links WHERE journal_id=?", (r["id"],)).fetchone()
+                if (previous[0] if previous else None) != r["linked_path"]:
+                    raise ValueError("Связь изменилась. Обновите список.")
+                self.db.execute(
+                    "INSERT INTO files(path,name,report_key,size,mtime,search_text) "
+                    "VALUES(:path,:name,:report_key,:size,:mtime,:search_text) "
+                    "ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime=excluded.mtime,"
+                    "name=excluded.name,report_key=excluded.report_key,search_text=excluded.search_text", f)
+                self.db.execute("INSERT OR REPLACE INTO archive_meta VALUES(?,?,?,?,?)",
+                                (f["path"],f["size"],f["mtime"],f["frames"],f["acquired"]))
             if not self.db.execute(
                 "SELECT 1 FROM files,journal WHERE files.path=? AND size=? AND mtime=? AND journal.id=?",
                 (f["path"], f["size"], f["mtime"], r["id"]),
@@ -1209,6 +1262,8 @@ DCM: {r['linked_path'] or r['note'] or 'Нет связи'}"""
                 "INSERT INTO links VALUES(?,?,?,?,?)",
                 (r["id"], f["path"], f["size"], f["mtime"], time_now()),
             )
+            if manual:
+                match_archive(self.db, lambda *args: None, None)
         self.refresh_all()
 
     def unlink(self):
