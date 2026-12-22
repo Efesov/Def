@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.5.6 • © Алексей Ефесов.
+"""RedUsersLab 1.5.6.0 CLEAN PRO • © Алексей Ефесов.
 Display filters only. The three compact ONNX networks operate on an 8-bit
 weld overview. Never write these results into raw pixels or measurements.
 """
@@ -11,13 +11,14 @@ import cv2 as c
 import numpy as np
 
 MAX = 11
-CLEAN = (12, 13, 14, 15)
+CLEAN = (12, 13, 14, 15, 16)
 NAMES = (
     "MAX · выравнивание",
     "CLEAN · баланс",
     "CLEAN · акцент",
     "CLEAN · мягкий",
     "CLEAN · фокус",
+    "CLEAN PRO · детали",
 )
 PARAMS = (
     ("max_gamma", "Гамма MAX", 0, 255, 127),
@@ -210,7 +211,18 @@ def clean_planes(img):
         + 19 * np.tanh(micro / 21)
         + 9 * np.tanh(sharp / 12)
     )
-    return [clip(clean), clip(extra)] + refine(b, [clip(x) for x in vs])
+    # Bounded residual, reduced where the models disagree or the edge is steep.
+    disagreement = np.maximum(abs(r - u), np.maximum(abs(r - n), abs(u - n)))
+    trust = 1 / (1 + disagreement / 4)
+    detail = bl(b, 0.65) - bl(b, 2.4)
+    edge = 1 / (1 + (detail / 18) ** 2)
+    pro = b + np.clip(
+        (base - b) * trust * 0.62
+        + edge * (9 * np.tanh(detail / 11) + 12 * np.tanh(coarse / 32)),
+        -14,
+        14,
+    )
+    return [clip(clean), clip(extra)] + refine(b, [clip(x) for x in vs]) + [clip(pro)]
 
 
 def refine(b, a):
@@ -247,7 +259,7 @@ def layers(raw, photo, overview, maximum):
     h, w = raw.shape
     lo, hi = float(raw.min()), float(raw.max())
     if hi <= lo:
-        return (overview,) * (1 if maximum else 4)
+        return (overview,) * (1 if maximum else len(CLEAN))
     if maximum:
         inverse = photo == "MONOCHROME1"
         flat_value = hi if inverse else lo
@@ -268,7 +280,9 @@ def layers(raw, photo, overview, maximum):
 
     if raw.size <= 3600000:
         return block(np.s_[:, :])
-    outputs = tuple(np.empty_like(overview) for _ in range(1 if maximum else 4))
+    outputs = tuple(
+        np.empty_like(overview) for _ in range(1 if maximum else len(CLEAN))
+    )
     margin = 736 if maximum else 176
     for y in range(0, h, 1024):
         for x in range(0, w, 1024):
