@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.5.2 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.5.3 — raw GV profiles, region contrast and display filters."""
 
 import threading
 import weakref
@@ -44,12 +44,13 @@ import VisionPreview
 import AICenter
 from PySide6.QtCore import QTimer
 import WeldRegion
+import SmartWeld
 import WeldTools
 import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.2"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.3"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -327,10 +328,17 @@ def render_quiet(amount, mode, strength, *args):
     return suppress_grain(normal, args[0], amount)
 
 
+def smart_overview(raw, photo):
+    settings = dict(dv.DEFAULT_SETTINGS)
+    keys = ("mode", "gamma", "shift", "width", "sharp", "noise", "local")
+    settings.update(zip(keys, dv.PROFILES["PRO"]))
+    return render_filtered(4, 65, raw, photo, dv.robust_limits(raw), settings)
+
+
 def render_inside(original, tracks, width, amount, mode, strength, *args):
-    if not tracks:
-        return original.copy()
     processed = render_quiet(amount, mode, strength, *args)
+    if not tracks:
+        return processed
     return WeldTools.local_image(processed, original, tracks, width)
 
 
@@ -1095,21 +1103,25 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setClipRect(t.mapRect(QRectF(0, 0, self.image.width(), self.image.height())))
-        for (u, v, r), ink in zip(tracks, ("#55f1d0", "#ffc565")):
-            path = QPainterPath()
-            for sign in (-1, 1):
-                indices = range(len(u)) if sign == -1 else reversed(range(len(u)))
-                for i in indices:
-                    x, y = float(u[i]), float(v[i] + sign * r[i] * self.weld_width)
+        for u, v, r in tracks:
+            direction = t.map(QPointF(1,0) if vertical else QPointF(0,1)) - t.map(QPointF(0,0))
+            order = 1 if direction.x()+direction.y() >= 0 else -1
+            for sign, ink in ((-order, "#55f1d0"), (order, "#ffc565")):
+                path = QPainterPath()
+                end = self.image.width() if vertical else self.image.height()
+                edge = np.clip(v + sign*r*self.weld_width, 0, end-1)
+                for i, (x, y) in enumerate(zip(u, edge)):
                     pt = t.map(QPointF(y, x) if vertical else QPointF(x, y))
-                    if sign == -1 and i == 0:
-                        path.moveTo(pt)
-                    else:
+                    if i:
                         path.lineTo(pt)
-            path.closeSubpath()
-            for color, size in (("#13232d", 3.1), (ink, 1.55)):
-                p.setPen(QPen(QColor(color), size))
-                p.drawPath(path)
+                    else:
+                        path.moveTo(pt)
+                for color, size in (("#13232d", 3.1), (ink, 1.55)):
+                    pen = QPen(QColor(color), size)
+                    if getattr(self,"band_uncertain",False):
+                        pen.setDashPattern([9/size, 5/size])
+                    p.setPen(pen)
+                    p.drawPath(path)
         p.restore()
 
     def mousePressEvent(self, event):
@@ -1359,7 +1371,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.5.2 · VISION HYBRID · Industrial Digital Radiography"
+            "RedUsersLab 1.5.5.3 · SMART WELD · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1579,7 +1591,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.2 VISION HYBRID</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.3 SMART WELD</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1822,7 +1834,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         proc.insertLayout(5, quiet)
         self.weld_job = None
         self.weld_generation = 0
-        self.weld_button = QPushButton("Автошов")
+        self.weld_button = QPushButton("SMART WELD")
         self.weld_button.setCheckable(True)
         self.weld_button.setToolTip(
             "Ctrl+W — искать область шва при смене кадра. Контур ориентировочный. Пробел на снимке скрывает его."
@@ -1840,6 +1852,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.weld_button.toggled.connect(self.search_weld)
         self.weld_note = self.label("Ориентировочная область шва")
         self.weld_note.setStyleSheet("color:#77dbc8;font-size:11px")
+        self.weld_note.setWordWrap(True)
         self.weld_note.hide()
         controls = QHBoxLayout()
         controls.addWidget(self.weld_button, 1)
@@ -2244,7 +2257,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         view.setFocus()
 
     def change_band(self, value):
-        self.view.weld_width = value / 100.0
+        self.view.weld_width = value / 100.0 * (1 + self.margin_band.value()/50.0)
         if self.view.weld_tracks and self.raw is not None:
             self.current_record()["weld_pct"] = value
             self.mark_dirty()
@@ -2252,6 +2265,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.view.update()
 
     def reset_weld(self):
+        self.inside_only.setChecked(False)
+        self.weld_warning = ""
         self.edit_band.setChecked(False)
         self.edits.clear()
         self.options.hide()
@@ -2275,7 +2290,10 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         if self.raw is None or not self.weld_button.isChecked():
             return
         fr = self.current_record()
+        default = 0 if fr.get("manual_weld") or "weld_pct" in fr else SmartWeld.DEFAULT_MARGIN
+        self.margin_band.setValue(fr.get("weld_margin", default))
         self.band_width.setValue(fr.get("weld_pct", 100))
+        self.change_band(self.band_width.value())
         key = (self.frame_token, self.weld_generation)
         self.weld_note.setText("Поиск по исходным GV…")
 
@@ -2283,7 +2301,13 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             if key != (self.frame_token, self.weld_generation):
                 return
             self.weld_job = None
-            self.view.weld_tracks = WeldTools.arrays(result)
+            self.weld_warning = message or ""
+            try:
+                self.view.weld_tracks = WeldTools.validated(result, self.raw.shape)
+            except (TypeError, ValueError, IndexError, OverflowError):
+                self.view.weld_tracks = None
+                self.weld_warning = "Неверная геометрия. Сбросьте контур."
+            result = self.view.weld_tracks
             self.ready_shape()
             self.view.weld_hidden = self.space_held
             self.view.update()
@@ -2291,22 +2315,21 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             self.band_width.setEnabled(result is not None)
             if result is None:
                 self.weld_note.setText(
-                    message or "Шов не найден уверенно. Проверьте кадр вручную."
+                    self.weld_warning or "Шов не найден. Задайте ROI."
                 )
             else:
-                self.weld_note.setText(f"Зон: {len(result[1])}  ·  Проверьте контуры")
+                self.guard_band()
 
             if result is None:
                 self.review.sync()
 
         if fr.get("manual_weld"):
-            finish(fr["manual_weld"])
-            self.weld_note.setText("Ручные границы · сохранены для кадра")
+            finish(fr["manual_weld"], "Ручной контур кадра.")
             return
         self.weld_job = self.submit(
-            WeldRegion.locate,
-            (self.raw, self.frames[self.index]["photo"]),
-            finish,
+            SmartWeld.locate,
+            (self.raw, self.frames[self.index]["photo"], smart_overview),
+            lambda answer: finish(*answer),
             lambda reason: finish(None, "Ошибка поиска: " + reason),
             background=True,
         )
@@ -2672,7 +2695,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
                 opts = dict(arguments[3], hybrid_long=long_gain, hybrid_fine=fine_gain,
                             _hybrid_cache=self.hybrid_cache)
                 arguments = (*arguments[:3], opts, *arguments[4:])
-            if self.inside_only.isChecked() and self.weld_button.isChecked():
+            if self.restrict_band():
                 arguments = (
                     self.original,
                     self.view.weld_tracks,
@@ -2709,7 +2732,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
                     + f"  ·  Зерно ↓ {fr.get('quiet_power',30)}%"
                 )
 
-            if self.inside_only.isChecked() and self.weld_button.isChecked():
+            if self.restrict_band():
                 self.title_label.setText(
                     self.title_label.text()
                     + (
@@ -2767,6 +2790,8 @@ def main():
             ai_frame = VisionPreview.ai_vision(sample, "MONOCHROME1", a)
             hybrid = render_filtered(HYBRID, 65, sample, "MONOCHROME1",
                                      dv.robust_limits(sample), dict(dv.DEFAULT_SETTINGS), None)
+            if SmartWeld.locate(np.zeros_like(sample), "MONOCHROME1", smart_overview)[0] is not None:
+                raise RuntimeError("SMART WELD flat field check failed")
             if hybrid.shape != a.shape or hybrid.dtype != np.uint8:
                 raise RuntimeError("HYBRID smoke test failed")
             if ai_frame.shape != a.shape or ai_frame.dtype != np.uint8:
