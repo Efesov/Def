@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.5.3 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.5.4 — raw GV profiles, region contrast and display filters."""
 
 import threading
 import weakref
@@ -46,11 +46,13 @@ from PySide6.QtCore import QTimer
 import WeldRegion
 import SmartWeld
 import WeldTools
+import SmartPorosity as sp
+from PySide6.QtWidgets import QCheckBox, QDialog, QPlainTextEdit
 import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.3"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.4"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -223,19 +225,26 @@ def hybrid_values(fr):
     def read(key, default):
         value = fr.get(key, default)
         return value if type(value) is int and 0 <= value <= 150 else default
-    return (read("hybrid_long", HYBRID_DEFAULTS[0]),
-            read("hybrid_fine", HYBRID_DEFAULTS[1]))
+
+    return (
+        read("hybrid_long", HYBRID_DEFAULTS[0]),
+        read("hybrid_fine", HYBRID_DEFAULTS[1]),
+    )
 
 
 class HybridCache:
     """One read-only exposure per viewer. Never written to the frame record."""
+
     def __init__(self):
         self.lock = threading.Lock()
         self.entry = None
 
     def layers(self, strength, raw, photo, limits, settings, window=None):
-        opts = {k:v for k,v in settings.items()
-                if k not in ("hybrid_long", "hybrid_fine", "_hybrid_cache")}
+        opts = {
+            k: v
+            for k, v in settings.items()
+            if k not in ("hybrid_long", "hybrid_fine", "_hybrid_cache")
+        }
         key = (photo, tuple(limits), opts, tuple(window or ()), strength)
         with self.lock:
             if self.entry is not None and not raw.flags.writeable:
@@ -247,7 +256,13 @@ class HybridCache:
             base = dv.process_image(raw, photo, limits, opts, window)
             overview = weld_view(raw, photo, limits, opts, base, 4, strength)
             layers = VisionPreview.hybrid_layers(
-                raw, photo, base, overview, strength / 100.0, opts.get("negative", False))
+                raw,
+                photo,
+                base,
+                overview,
+                strength / 100.0,
+                opts.get("negative", False),
+            )
             if not raw.flags.writeable and raw.size <= 16_000_000:
                 self.entry = weakref.ref(raw), key, layers
             return layers
@@ -256,15 +271,27 @@ class HybridCache:
 def render_filtered(mode, strength, *args):
     if mode == HYBRID and strength:
         cache = args[3].get("_hybrid_cache") or HybridCache()
-        return VisionPreview.mix_hybrid(cache.layers(strength, *args),
-                                        *hybrid_values(args[3]))
+        return VisionPreview.mix_hybrid(
+            cache.layers(strength, *args), *hybrid_values(args[3])
+        )
     base = dv.process_image(*args)
     if mode == 9:
-        return VisionPreview.ai_vision(args[0], args[1], base, strength / 100.0,
-                                      negative=args[3].get("negative", False))
+        return VisionPreview.ai_vision(
+            args[0],
+            args[1],
+            base,
+            strength / 100.0,
+            negative=args[3].get("negative", False),
+        )
     if mode in (7, 8):
-        return VisionPreview.vision_pro(args[0], args[1], base, strength / 100.0,
-                                        negative=args[3].get("negative", False), clarity=mode == 8)
+        return VisionPreview.vision_pro(
+            args[0],
+            args[1],
+            base,
+            strength / 100.0,
+            negative=args[3].get("negative", False),
+            clarity=mode == 8,
+        )
     if mode == 6 and strength:
         return VisionPreview.vision_preview(args[0], args[1], base, strength / 100.0)
     if mode in (4, 5):
@@ -386,11 +413,15 @@ KEY = "indication_reviews_v1"
 
 def review_counts(rows):
     from collections import Counter
+
     yes = [r for r in rows if r["status"] == "positive"]
-    return dict(frames=len({r["exposure"] for r in rows}), positive=len(yes),
-                manual=sum(r["mode"] == "manual" for r in yes),
-                negative=sum(r["status"] == "negative" for r in rows),
-                classes=dict(Counter(r.get("class_code") or "Без класса" for r in yes)))
+    return dict(
+        frames=len({r["exposure"] for r in rows}),
+        positive=len(yes),
+        manual=sum(r["mode"] == "manual" for r in yes),
+        negative=sum(r["status"] == "negative" for r in rows),
+        classes=dict(Counter(r.get("class_code") or "Без класса" for r in yes)),
+    )
 
 
 def export_file(target, source, stamp, frames, rows):
@@ -411,7 +442,10 @@ def export_file(target, source, stamp, frames, rows):
         coordinates="original pixels [x0,y0,x1,y1), exposure starts at 1",
         statistics=review_counts(rows),
         scope="Reviewed suggestions and confirmed manual boxes only. Negative rejects this proposal only. Other pixels are unlabeled.",
-        exposures=frames,
+        exposures=[
+            {k: v for k, v in f.items() if k != "file_pore_ledger"} for f in frames
+        ],
+        pore_ledger=frames[0].get("file_pore_ledger") if frames else None,
         reviews=rows,
     )
     with target.open("x", encoding="utf-8") as out:
@@ -429,15 +463,25 @@ def gap_value(line, scale):
     value = pixels * scale
     if not (pixels > 0 and scale > 0 and math.isfinite(value)):
         return None
-    return dict(line=list(line), scale=scale, pixels=pixels, mm=value,
-                range_mm=[1.5, 3.0], within_range=1.5 <= value <= 3.0,
-                saved_utc=datetime.now(timezone.utc).isoformat())
+    return dict(
+        line=list(line),
+        scale=scale,
+        pixels=pixels,
+        mm=value,
+        range_mm=[1.5, 3.0],
+        within_range=1.5 <= value <= 3.0,
+        saved_utc=datetime.now(timezone.utc).isoformat(),
+    )
+
 
 def gap_text(gap):
     label = "в диапазоне" if gap["within_range"] else "вне диапазона"
-    return (f"H = {gap['mm']:.5f} мм · {label}\n"
-            f"{gap['pixels']:.2f} px × {gap['scale']:.8f} мм/px\n"
-            "Ориентир 1,50–3,00 мм включительно • Сравнение до округления").replace(".", ",")
+    return (
+        f"H = {gap['mm']:.5f} мм · {label}\n"
+        f"{gap['pixels']:.2f} px × {gap['scale']:.8f} мм/px\n"
+        "Ориентир 1,50–3,00 мм включительно • Сравнение до округления"
+    ).replace(".", ",")
+
 
 def manifest(w):
     frames = []
@@ -457,6 +501,13 @@ def manifest(w):
         for entry in record.get(KEY, {}).values():
             if entry["status"] in ("positive", "negative"):
                 rows.append(dict(entry, exposure=i))
+    if frames and w.record.get("pore_ledger_v1"):
+        ledger = w.record["pore_ledger_v1"]
+        frames[0]["file_pore_ledger"] = dict(
+            scope="entire file, manual, linear [start,start+100mm)",
+            position_size_um=ledger,
+            maximum_sum_start_um_count=sp.maximum100(ledger),
+        )
     return frames, rows
 
 
@@ -512,7 +563,9 @@ class Review:
             original.currentIndexChanged.connect(proxy.setCurrentIndex)
             col.addWidget(proxy)
         self.add_box = w.button("+  Обвести вручную", self.start_manual)
-        self.add_box.setStyleSheet("QPushButton:enabled{color:#62e8c6;background:#173334;border:1px solid #296661}")
+        self.add_box.setStyleSheet(
+            "QPushButton:enabled{color:#62e8c6;background:#173334;border:1px solid #296661}"
+        )
         col.addWidget(self.add_box)
         self.zoom = w.button("К метке", self.focus)
         row(self.zoom, w.button("К шву", w.fit_weld), w.button("Весь кадр", w.fit_view))
@@ -581,18 +634,120 @@ class Review:
         self.clear = w.button("Снять решение", lambda: self.decide("pending"))
         self.skip = w.button("К новой метке", self.pending)
         row(self.clear, self.skip)
+        self.group_only = QCheckBox("Проверять группы Ab / Ac")
+        self.group_only.setToolTip(
+            "Решение по группе сохраняется отдельно. Отказ не отменяет отдельные поры."
+        )
+        self.group_only.toggled.connect(lambda _: self.sync())
+        col.addWidget(self.group_only)
+        self.guard = QCheckBox("Отсекать точки на линиях")
+        self.guard.setToolTip(
+            "Снимите флажок для повторного поиска без фильтра протяжённых линий."
+        )
+        self.guard.setChecked(w.suppress_lines.isChecked())
+        self.guard.toggled.connect(w.suppress_lines.setChecked)
+        w.suppress_lines.toggled.connect(self.guard.setChecked)
+        col.addWidget(self.guard)
+        self.sum_button = w.button("∑ пор на 100 мм", self.pore_sum)
+        col.addWidget(self.sum_button)
         self.note = w.label(
             "ЛКМ — выбор, ПКМ — решение. Класс выберите до подтверждения. Отказ касается только подсказки. Удерживайте пробел на снимке для сверки."
         )
         self.note.setStyleSheet("color:#97abc1;font-size:12px")
         self.totals = w.label()
-        self.totals.setStyleSheet("color:#b6dfeb;background:#142332;padding:8px;border-radius:5px")
+        self.totals.setStyleSheet(
+            "color:#b6dfeb;background:#142332;padding:8px;border-radius:5px"
+        )
         col.addWidget(self.totals)
         col.addWidget(self.note)
         col.addStretch()
         self.output = w.button("Экспорт разметки DCM  ·  JSON", self.export)
         col.addWidget(self.output)
         self.sync()
+
+    def pore_sum(self):
+        w = self.w
+        if w.raw is None or not w.record:
+            return
+        token = (w.file_token, w.frame_token)
+        old = w.record.get("pore_ledger_v1", [])
+        dialog = QDialog(w)
+        dialog.setWindowTitle("∑ пор · " + w.path.name)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, False)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.resize(600, 490)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(
+            w.label(
+                "Все экспозиции этого файла · одна общая линейная шкала.\n"
+                "Одна строка на каждую измеренную пору, включая поры в группах. "
+                "Введите координату и размер через пробел, например 345,5  1,2. "
+                "Повторы с соседних экспозиций учитывайте один раз. "
+                "Замыкание через ноль не учитывается."
+            )
+        )
+        editor = QPlainTextEdit()
+        editor.setPlaceholderText("Координата, мм    Размер, мм")
+        editor.setPlainText("\n".join(f"{p/1000:.3f}  {v/1000:.3f}" for p, v in old))
+        layout.addWidget(editor)
+        result = w.label("")
+        layout.addWidget(result)
+        layout.addWidget(
+            w.label(
+                "Сумма только по введённым данным. Размер рамки не используется. Журнал U остаётся без изменений."
+            )
+        )
+        save = w.button("Сохранить измерения", dialog.accept)
+        layout.addWidget(save)
+        layout.addWidget(w.button("Отмена", dialog.reject))
+
+        def recalc():
+            try:
+                values = sp.readings(editor.toPlainText())
+                best = sp.maximum100(values)
+                if best:
+                    total, start, n = best
+                    msg = (
+                        f"Максимум ∑ = {total/1000:.3f} мм · {n} из {len(values)} пор\n"
+                        f"От {start/1000:.3f} включительно до {start/1000+100:.3f} мм исключительно"
+                    )
+                    if len(set(map(tuple, values))) != len(values):
+                        msg += (
+                            "\nПовтор координаты и размера. Проверьте возможный дубль."
+                        )
+                    result.setText(msg)
+                else:
+                    result.setText(
+                        "Нет данных. Сохранение пустого списка очистит измерения."
+                    )
+                save.setEnabled(True)
+            except ValueError as exc:
+                result.setText(str(exc))
+                save.setEnabled(False)
+
+        editor.textChanged.connect(recalc)
+        recalc()
+        if dialog.exec() != QDialog.Accepted or token != (w.file_token, w.frame_token):
+            return
+        values = sp.readings(editor.toPlainText())
+        if (
+            old
+            and not values
+            and QMessageBox.question(w, "∑", "Очистить список измерений этого файла?")
+            != QMessageBox.Yes
+        ):
+            return
+        if token != (w.file_token, w.frame_token):
+            return
+        try:
+            dv.verify_source(w.path, w.stamp)
+        except Exception as exc:
+            w.error(exc)
+            return
+        w.record["pore_ledger_v1"] = values
+        if not w.save_record():
+            w.record["pore_ledger_v1"] = old
+            w.mark_dirty()
 
     def start_manual(self):
         if not self.active or self.w.raw is None:
@@ -624,12 +779,19 @@ class Review:
             return
         for other, entry in self.records().items():
             if entry["bbox"] == box:
-                w.info_message("Для этих координат уже есть решение. Проверьте прежнюю метку.")
+                w.info_message(
+                    "Для этих координат уже есть решение. Проверьте прежнюю метку."
+                )
                 return
         labels = [self.klass.itemText(i) for i in range(1, self.klass.count())]
-        choice, ok = QInputDialog.getItem(w, "Подтвердить ручную метку",
+        choice, ok = QInputDialog.getItem(
+            w,
+            "Подтвердить ручную метку",
             f"Экспозиция {w.index+1} · {a-x} × {b-y} px\nВыберите класс. OK сохранит подтверждённую область.",
-            labels, 0, False)
+            labels,
+            0,
+            False,
+        )
         if not ok or not self.active or token != w.frame_token:
             return
         try:
@@ -639,8 +801,14 @@ class Review:
             return
         fr = w.current_record()
         prev = fr.get(KEY, {})
-        entry = dict(mode="manual", bbox=box, class_code=self.klass.itemData(labels.index(choice)+1),
-                     status="positive", updated=datetime.now(timezone.utc).isoformat(), version=VERSION)
+        entry = dict(
+            mode="manual",
+            bbox=box,
+            class_code=self.klass.itemData(labels.index(choice) + 1),
+            status="positive",
+            updated=datetime.now(timezone.utc).isoformat(),
+            version=VERSION,
+        )
         fr[KEY] = {**prev, key: entry}
         if not w.save_record():
             fr[KEY] = prev
@@ -657,7 +825,8 @@ class Review:
         self.totals.setText(
             f"DCM   ·   С решениями {s['frames']} из {len(frames)}\n"
             f"Подтверждено {s['positive']}   ·   Вручную {s['manual']}\n"
-            f"Отклонено подсказок {s['negative']}\n" + classes)
+            f"Отклонено подсказок {s['negative']}\n" + classes
+        )
 
     def open(self, on):
         w = self.w
@@ -691,7 +860,11 @@ class Review:
     def sync(self):
         w = self.w
         v = self.v
-        keep = self.items[self.idx][0] if self.idx >= 0 and self.token and self.token[0] == w.frame_token else None
+        keep = (
+            self.items[self.idx][0]
+            if self.idx >= 0 and self.token and self.token[0] == w.frame_token
+            else None
+        )
         self.idx = -1
         self.items = []
         self.token = None
@@ -699,12 +872,30 @@ class Review:
         if not self.active:
             return
         mode = v.mark_kind
+        self.group_only.setVisible(mode == 1)
+        self.guard.setVisible(mode == 1)
+        self.group_data = {}
+        grouped = mode == 1 and self.group_only.isChecked()
         self.add_box.setEnabled(w.raw is not None)
         self.update_counts()
         if w.raw is not None and w.current_record() is not None:
             self.token = (w.frame_token, w.hint_key)
             h, b = w.raw.shape
-            for x, y, dx, dy in (v.suggestions if mode else ()):
+            if grouped:
+                for tag, group in v.pore_groups:
+                    if len(group) < 3:
+                        continue
+                    box = [
+                        min(x for x, y, a, b in group),
+                        min(y for x, y, a, b in group),
+                        max(x + a for x, y, a, b in group),
+                        max(y + b for x, y, a, b in group),
+                    ]
+                    parts = sorted([x, y, x + a, y + b] for x, y, a, b in group)
+                    key = "group:" + json.dumps(parts, separators=(",", ":"))
+                    self.group_data[key] = dict(proposal=tag, members_xyxy=parts)
+                    self.items.append((key, box))
+            for x, y, dx, dy in (v.suggestions if mode and not grouped else ()):
                 box = [
                     max(0, int(x)),
                     max(0, int(y)),
@@ -722,6 +913,8 @@ class Review:
             )
             known = {k for k, _ in self.items}
             for k, entry in self.records().items():
+                if k.startswith("group:") != grouped:
+                    continue
                 if entry["mode"] in ("manual", FIELDS[mode]) and k not in known:
                     self.items.append((k, entry["bbox"]))
         self.select(next((i for i, (k, _) in enumerate(self.items) if k == keep), 0))
@@ -772,6 +965,8 @@ class Review:
                     )
                 )
             )
+            if self.v.mark_kind == 1 and self.group_only.isChecked():
+                msg = "Нет групп. Снимите флажок для проверки точек."
             self.preview.setText(msg or "Нет подсказок в этой зоне")
             return
         k, box = self.items[self.idx]
@@ -812,6 +1007,12 @@ class Review:
         self.coords.setText(
             f"X {cx}   Y {cy}   ·   GV {float(w.raw[cy,cx]):g}   ·   автоокно"
         )
+
+        if k.startswith("group:"):
+            meta = self.group_data.get(k, self.records().get(k, {}))
+            self.coords.setText(
+                f"Группа · {meta.get('proposal','?')}? · {len(meta.get('members_xyxy',[]))} точек. Решение только о группе."
+            )
 
     def focus(self):
         if self.idx < 0:
@@ -864,7 +1065,19 @@ class Review:
         key, box = self.items[self.idx]
         fr = w.current_record()
         manual = key.startswith("manual:")
-        if manual and (status == "negative" or (status == "positive" and not self.klass.currentData())):
+        if manual and (
+            status == "negative"
+            or (status == "positive" and not self.klass.currentData())
+        ):
+            return
+        if (
+            key.startswith("group:")
+            and status == "positive"
+            and self.klass.currentData() not in ("Ab", "Ac")
+        ):
+            w.info_message(
+                "Выберите Ab или Ac. Чтобы проверить отдельные поры, отключите режим групп."
+            )
             return
         prev = fr.get(KEY, {})
         rows = prev.copy()
@@ -878,6 +1091,13 @@ class Review:
                 class_code=self.klass.currentData() if status == "positive" else None,
                 updated=datetime.now(timezone.utc).isoformat(),
                 version=VERSION,
+            )
+        if key.startswith("group:") and status != "pending":
+            meta = self.group_data.get(key, prev.get(key, {}))
+            rows[key].update(
+                proposal=meta["proposal"],
+                members_xyxy=meta["members_xyxy"],
+                scope="group only, not a decision on individual pores",
             )
         fr[KEY] = rows
         if not w.save_record():
@@ -901,6 +1121,7 @@ class Review:
             return
         p.save()
         p.setRenderHint(p.RenderHint.Antialiasing)
+        self.v.draw_groups(p, t)
         for i, (k, box) in enumerate(self.items):
             r = self.geometry(t, box)
             pt = r.center()
@@ -909,7 +1130,7 @@ class Review:
             radius = max(7.0, max(r.width(), r.height()) * 0.5 + 3)
             for ink, width in [("#101721", 3.6), (color, 1.8)]:
                 p.setPen(QPen(QColor(ink), width))
-                if self.v.mark_kind == 1 and not k.startswith("manual:"):
+                if self.v.mark_kind == 1 and not k.startswith(("manual:", "group:")):
                     p.drawEllipse(pt, radius, radius)
                 else:
                     p.drawRoundedRect(r.adjusted(-3, -3, 3, 3), 3, 3)
@@ -966,11 +1187,15 @@ class Review:
             menu = QMenu(v)
             actions = {
                 menu.addAction(title): s
-                for title, s in ([("Обновить класс", "positive"), ("Удалить рамку", "pending")] if item[0].startswith("manual:") else [
-                    ("✓   Подтвердить", "positive"),
-                    ("×   Отклонить подсказку", "negative"),
-                    ("Снять решение", "pending"),
-                ])
+                for title, s in (
+                    [("Обновить класс", "positive"), ("Удалить рамку", "pending")]
+                    if item[0].startswith("manual:")
+                    else [
+                        ("✓   Подтвердить", "positive"),
+                        ("×   Отклонить подсказку", "negative"),
+                        ("Снять решение", "pending"),
+                    ]
+                )
             }
             choice = menu.exec(event.globalPosition().toPoint())
             menu.deleteLater()
@@ -988,7 +1213,9 @@ class Review:
         if not w.record or not w.save_record():
             return
         frames, rows = manifest(w)
-        if not rows and not any("manual_gap" in f for f in frames):
+        if not rows and not any(
+            "manual_gap" in f or "file_pore_ledger" in f for f in frames
+        ):
             w.info_message("В файле нет проверенных меток.")
             return
         dest, _ = QFileDialog.getSaveFileName(
@@ -1022,7 +1249,7 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
     weld_hidden = False
 
     split_enabled = False
-    split_fraction = .5
+    split_fraction = 0.5
     split_reference = None
     split_drag = False
     split_cache = None
@@ -1037,16 +1264,21 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
 
     def has_split(self):
         ref = self.split_reference
-        return (self.split_enabled and not self.weld_hidden and self.image is not None
-                and ref is not None and ref.image is not None
-                and ref.image.size() == self.image.size())
+        return (
+            self.split_enabled
+            and not self.weld_hidden
+            and self.image is not None
+            and ref is not None
+            and ref.image is not None
+            and ref.image.size() == self.image.size()
+        )
 
     def draw_reference(self, painter, target):
         if not self.has_split():
             return
         ref = self.split_reference
         img = ref.image
-        if self.zoom < .98:
+        if self.zoom < 0.98:
             size = self.scaled_size
             key = (img.cacheKey(), size)
             if self.split_cache is None or self.split_cache[0] != key:
@@ -1069,11 +1301,11 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
             x = self.split_x()
             p.setPen(QPen(QColor("#55e6d1"), 2))
             p.drawLine(x, 0, x, self.height())
-            p.fillRect(x-16, 8, 32, 25, QColor("#12554f"))
+            p.fillRect(x - 16, 8, 32, 25, QColor("#12554f"))
             p.setPen(QColor("#ffffff"))
-            p.drawText(QRectF(x-16, 8, 32, 25), CENTER, "↔")
-            for start, label in ((x-115, "Исходное"), (x+18, "Обработка")):
-                if 0 <= start <= self.width()-97:
+            p.drawText(QRectF(x - 16, 8, 32, 25), CENTER, "↔")
+            for start, label in ((x - 115, "Исходное"), (x + 18, "Обработка")):
+                if 0 <= start <= self.width() - 97:
                     box = QRectF(start, 8, 97, 25)
                     p.fillRect(box, QColor(9, 20, 29, 220))
                     p.drawText(box, CENTER, label)
@@ -1082,7 +1314,9 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
 
     def mouseMoveEvent(self, event):
         if self.split_drag:
-            self.split_fraction = min(.98, max(.02, event.position().x()/max(1, self.width())))
+            self.split_fraction = min(
+                0.98, max(0.02, event.position().x() / max(1, self.width()))
+            )
             self.update()
             event.accept()
             return
@@ -1104,12 +1338,14 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setClipRect(t.mapRect(QRectF(0, 0, self.image.width(), self.image.height())))
         for u, v, r in tracks:
-            direction = t.map(QPointF(1,0) if vertical else QPointF(0,1)) - t.map(QPointF(0,0))
-            order = 1 if direction.x()+direction.y() >= 0 else -1
+            direction = t.map(QPointF(1, 0) if vertical else QPointF(0, 1)) - t.map(
+                QPointF(0, 0)
+            )
+            order = 1 if direction.x() + direction.y() >= 0 else -1
             for sign, ink in ((-order, "#55f1d0"), (order, "#ffc565")):
                 path = QPainterPath()
                 end = self.image.width() if vertical else self.image.height()
-                edge = np.clip(v + sign*r*self.weld_width, 0, end-1)
+                edge = np.clip(v + sign * r * self.weld_width, 0, end - 1)
                 for i, (x, y) in enumerate(zip(u, edge)):
                     pt = t.map(QPointF(y, x) if vertical else QPointF(x, y))
                     if i:
@@ -1118,16 +1354,20 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
                         path.moveTo(pt)
                 for color, size in (("#13232d", 3.1), (ink, 1.55)):
                     pen = QPen(QColor(color), size)
-                    if getattr(self,"band_uncertain",False):
-                        pen.setDashPattern([9/size, 5/size])
+                    if getattr(self, "band_uncertain", False):
+                        pen.setDashPattern([9 / size, 5 / size])
                     p.setPen(pen)
                     p.drawPath(path)
         p.restore()
 
     def mousePressEvent(self, event):
-        if (self.has_split() and event.button() == Qt.MouseButton.LeftButton
-                and abs(event.position().x()-self.split_x()) <= (16 if event.position().y()<34 else 6)
-                and self.start is None):
+        if (
+            self.has_split()
+            and event.button() == Qt.MouseButton.LeftButton
+            and abs(event.position().x() - self.split_x())
+            <= (16 if event.position().y() < 34 else 6)
+            and self.start is None
+        ):
             self.split_drag = True
             event.accept()
             return
@@ -1362,16 +1602,20 @@ QStatusBar {background:#10151c;color:#8da2b8}
 class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def export_pdf(self):
         import MacroRK
+
         try:
             row = self.get_current_journal_link()
             MacroRK.show(self, row)
         except Exception as exc:
-            self.error(str(exc) + "\nДля запуска без связи выберите строку в Архиве РК → Макрос РК.")
+            self.error(
+                str(exc)
+                + "\nДля запуска без связи выберите строку в Архиве РК → Макрос РК."
+            )
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.5.3 · SMART WELD · Industrial Digital Radiography"
+            "RedUsersLab 1.5.5.4 · SMART POROSITY · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1591,7 +1835,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.3 SMART WELD</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.4 SMART POROSITY</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1808,7 +2052,9 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         proc.insertLayout(3, focus_row)
         power = QHBoxLayout()
         self.vision_button = self.button("VISION", self.vision_preset)
-        self.vision_button.setToolTip("PRO + VISION 65 % · Ctrl+Alt+V. Сбрасывает ручное окно текущего кадра.")
+        self.vision_button.setToolTip(
+            "PRO + VISION 65 % · Ctrl+Alt+V. Сбрасывает ручное окно текущего кадра."
+        )
         self.vision_button.setStyleSheet("color:#52e5cf;font-weight:600")
         power.addWidget(self.vision_button)
         power.addWidget(self.focus_power, 1)
@@ -1873,12 +2119,18 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         row_pro = QHBoxLayout()
         self.pro_button = self.button("VISION PRO", self.pro_preset)
         self.pro_button.setStyleSheet("background:#12645c;color:white;font-weight:bold")
-        self.pro_button.setToolTip("B · Умеренная чёткость 65 %. Сбрасывает ручное окно.")
+        self.pro_button.setToolTip(
+            "B · Умеренная чёткость 65 %. Сбрасывает ручное окно."
+        )
         self.split_button = QPushButton("До / после")
         self.split_button.setCheckable(True)
         self.split_button.setShortcut(QKeySequence("Ctrl+B"))
-        self.split_button.setToolTip("Ctrl+B · Перетащите вертикальную линию. Слева исходное автоокно.")
-        self.split_button.setStyleSheet("QPushButton:checked{background:#166358;color:white}")
+        self.split_button.setToolTip(
+            "Ctrl+B · Перетащите вертикальную линию. Слева исходное автоокно."
+        )
+        self.split_button.setStyleSheet(
+            "QPushButton:checked{background:#166358;color:white}"
+        )
         self.split_button.toggled.connect(self.toggle_divider)
         row_pro.addWidget(self.pro_button)
         self.ai_vision_button = self.button("AI VISION", self.ai_preset)
@@ -1893,8 +2145,12 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.hybrid_cache = HybridCache()
         quick = QHBoxLayout()
         self.hybrid_button = self.button("HYBRID", self.hybrid_preset)
-        self.hybrid_button.setStyleSheet("background:#12645c;color:white;font-weight:bold")
-        self.hybrid_button.setToolTip("PRO 65 %. Сброс окна GV. Сохранить настройки ползунков кадра.")
+        self.hybrid_button.setStyleSheet(
+            "background:#12645c;color:white;font-weight:bold"
+        )
+        self.hybrid_button.setToolTip(
+            "PRO 65 %. Сброс окна GV. Сохранить настройки ползунков кадра."
+        )
         self.overview_button = self.button("Шов · обзор", lambda: self.select_focus(4))
         quick.addWidget(self.hybrid_button)
         quick.addWidget(self.overview_button)
@@ -1923,8 +2179,10 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.review = Review(self, head, icon)
         self.ai_button = self.button("AI · Центр", self.open_ai)
         self.ai_button.setToolTip("Статистика и выборки по архиву · Ctrl+Shift+A")
-        self.ai_button.setStyleSheet("color:#66e2c6;background:#173334;border:1px solid #296661")
-        head.insertWidget(head.indexOf(self.review.toggle)+1,self.ai_button)
+        self.ai_button.setStyleSheet(
+            "color:#66e2c6;background:#173334;border:1px solid #296661"
+        )
+        head.insertWidget(head.indexOf(self.review.toggle) + 1, self.ai_button)
         ai_key = QShortcut(QKeySequence("Ctrl+Shift+A"), self)
         ai_key.activated.connect(self.open_ai)
         self.shortcuts.append(ai_key)
@@ -2044,13 +2302,28 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         if not gap:
             self.info_message("Проверьте длину линии и масштаб.")
             return
-        prompt = gap_text(gap) + "\n\nПодтвердите масштаб в плоскости объекта и применимость диапазона. Сохранить H для этой экспозиции?"
+        prompt = (
+            gap_text(gap)
+            + "\n\nПодтвердите масштаб в плоскости объекта и применимость диапазона. Сохранить H для этой экспозиции?"
+        )
         if fr.get("thermal_gap"):
             prompt += "\nПрежняя запись H будет заменена."
-        if QMessageBox.question(self, "Тепловой зазор", prompt,
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        if (
+            QMessageBox.question(
+                self,
+                "Тепловой зазор",
+                prompt,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            != QMessageBox.Yes
+        ):
             return
-        if fr is self.current_record() and gap["line"] in fr["lines"] and scale == self.scale.value():
+        if (
+            fr is self.current_record()
+            and gap["line"] in fr["lines"]
+            and scale == self.scale.value()
+        ):
             fr["thermal_gap"] = gap
             self.gap_sync()
             self.mark_dirty()
@@ -2058,9 +2331,18 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
 
     def gap_clear(self):
         fr = self.current_record()
-        if fr and fr.get("thermal_gap") and QMessageBox.question(
-                self, "Тепловой зазор", "Удалить запись H этой экспозиции?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+        if (
+            fr
+            and fr.get("thermal_gap")
+            and QMessageBox.question(
+                self,
+                "Тепловой зазор",
+                "Удалить запись H этой экспозиции?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            == QMessageBox.Yes
+        ):
             fr.pop("thermal_gap", None)
             self.gap_sync()
             self.mark_dirty()
@@ -2080,9 +2362,15 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
 
         menu.addSeparator()
         line = list(self.current_record()["lines"][hit])
+
         def measure_selected():
-            if token == self.frame_token and hit < len(self.current_record()["lines"]) and self.current_record()["lines"][hit] == line:
+            if (
+                token == self.frame_token
+                and hit < len(self.current_record()["lines"])
+                and self.current_record()["lines"][hit] == line
+            ):
                 self.gap_measure(hit)
+
         menu.addAction("H · Тепловой зазор").triggered.connect(measure_selected)
         for i, width in enumerate(WIDTHS):
             action = menu.addAction(f"Профиль GV · {width} px")
@@ -2257,7 +2545,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         view.setFocus()
 
     def change_band(self, value):
-        self.view.weld_width = value / 100.0 * (1 + self.margin_band.value()/50.0)
+        self.view.weld_width = value / 100.0 * (1 + self.margin_band.value() / 50.0)
         if self.view.weld_tracks and self.raw is not None:
             self.current_record()["weld_pct"] = value
             self.mark_dirty()
@@ -2290,7 +2578,9 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         if self.raw is None or not self.weld_button.isChecked():
             return
         fr = self.current_record()
-        default = 0 if fr.get("manual_weld") or "weld_pct" in fr else SmartWeld.DEFAULT_MARGIN
+        default = (
+            0 if fr.get("manual_weld") or "weld_pct" in fr else SmartWeld.DEFAULT_MARGIN
+        )
         self.margin_band.setValue(fr.get("weld_margin", default))
         self.band_width.setValue(fr.get("weld_pct", 100))
         self.change_band(self.band_width.value())
@@ -2344,39 +2634,52 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         if row:
             self.open_ai_row(row)
 
-    def open_ai_row(self,row):
+    def open_ai_row(self, row):
         if self.review.active:
             self.review.toggle.click()
         token = self.file_token
-        self.add_files([row["path"]],True)
+        self.add_files([row["path"]], True)
         if self.file_token != token and self.stamp == row["stamp"]:
-            self.ai_pending = (self.file_token,row)
+            self.ai_pending = (self.file_token, row)
 
     def focus_ai_row(self, token, frame_token, row):
-        if (token,frame_token) != (self.file_token,self.frame_token) or self.raw is None:
+        if (token, frame_token) != (
+            self.file_token,
+            self.frame_token,
+        ) or self.raw is None:
             return
-        if row["exposure"] != self.index+1:
-            self.ai_pending = (token,row)
-            self.exposures.setCurrentRow(row["exposure"]-1)
+        if row["exposure"] != self.index + 1:
+            self.ai_pending = (token, row)
+            self.exposures.setCurrentRow(row["exposure"] - 1)
             return
         if row["box"]:
             self.review.toggle.setChecked(True)
-            self.review.mode.setCurrentIndex(FIELDS.index(row["mode"]) if row["mode"] in FIELDS else 0)
+            self.review.mode.setCurrentIndex(
+                1
+                if row["mode"] == "group"
+                else FIELDS.index(row["mode"]) if row["mode"] in FIELDS else 0
+            )
+            self.review.group_only.setChecked(row["key"].startswith("group:"))
             self.review.sync_keep(row["key"])
-            if self.review.idx >= 0 and self.review.items[self.review.idx][0] == row["key"]:
+            if (
+                self.review.idx >= 0
+                and self.review.items[self.review.idx][0] == row["key"]
+            ):
                 self.review.focus()
             else:
-                self.statusBar().showMessage("Состав меток изменился. Обновите центр AI.")
+                self.statusBar().showMessage(
+                    "Состав меток изменился. Обновите центр AI."
+                )
 
     def update_source_info(self):
         super().update_source_info()
         self.search_weld()
-        pending = getattr(self,"ai_pending",None)
+        pending = getattr(self, "ai_pending", None)
         self.ai_pending = None
         if pending and pending[0] == self.file_token:
             token, row = pending
             frame = self.frame_token
-            QTimer.singleShot(0,lambda:self.focus_ai_row(token,frame,row))
+            QTimer.singleShot(0, lambda: self.focus_ai_row(token, frame, row))
 
     def refresh_image(self):
         self.view.weld_hidden = self.space_held
@@ -2390,8 +2693,13 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         keys = ("mode", "gamma", "shift", "width", "sharp", "noise", "local")
         for frame in self.record["frames"]:
             frame["settings"].update(zip(keys, dv.PROFILES["PRO"]))
-            frame.update(gv_filter=HYBRID, gv_last_mode=HYBRID, gv_strength=65,
-                         hybrid_long=120, hybrid_fine=125)
+            frame.update(
+                gv_filter=HYBRID,
+                gv_last_mode=HYBRID,
+                gv_strength=65,
+                hybrid_long=120,
+                hybrid_fine=125,
+            )
 
     def select_file(self, *args):
         self.cancel_pick()
@@ -2675,7 +2983,9 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         fr["gv_filter"] = self.filter_mode.currentIndex()
         fr["gv_strength"] = self.strength.value()
         if fr["gv_filter"] == HYBRID:
-            for key, (slider, label) in zip(("hybrid_long", "hybrid_fine"), self.hybrid_controls):
+            for key, (slider, label) in zip(
+                ("hybrid_long", "hybrid_fine"), self.hybrid_controls
+            ):
                 fr[key] = slider.value()
                 label.setText(f"{fr[key]} %")
         self.strength.setEnabled(bool(fr["gv_filter"]))
@@ -2692,8 +3002,12 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             strength = fr.get("gv_strength", 40)
             if mode == HYBRID:
                 long_gain, fine_gain = hybrid_values(fr)
-                opts = dict(arguments[3], hybrid_long=long_gain, hybrid_fine=fine_gain,
-                            _hybrid_cache=self.hybrid_cache)
+                opts = dict(
+                    arguments[3],
+                    hybrid_long=long_gain,
+                    hybrid_fine=fine_gain,
+                    _hybrid_cache=self.hybrid_cache,
+                )
                 arguments = (*arguments[:3], opts, *arguments[4:])
             if self.restrict_band():
                 arguments = (
@@ -2722,7 +3036,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             strength = fr.get("gv_strength", 40)
             if mode in range(1, len(FILTERS)) and strength:
                 self.title_label.setText(
-                    self.title_label.text() + f"  ·  {FILTERS[mode]} {strength}%"
+                    self.title_label.text()
+                    + f"  ·  {FILTERS[mode]} {strength}%"
                     + ("  ·  %d / %d" % hybrid_values(fr) if mode == HYBRID else "")
                 )
 
@@ -2745,6 +3060,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
 
 def install_icon(app):
     from PySide6.QtGui import QIcon
+
     path = Path(__file__).resolve().with_name("RedUsersLab.ico")
     icon = QIcon(str(path))
     if icon.pixmap(32, 32).isNull():
@@ -2756,6 +3072,7 @@ def install_icon(app):
 def main():
     if "--smoke-test" in sys.argv:
         import tempfile, os
+
         with tempfile.TemporaryDirectory() as folder:
             os.environ["QT_QPA_PLATFORM"] = "offscreen"
             app = QApplication([])
@@ -2767,6 +3084,7 @@ def main():
             w.show()
             app.processEvents()
             import time
+
             center = AICenter.Center(w)
             center.show()
             deadline = time.monotonic() + 10
@@ -2778,6 +3096,7 @@ def main():
             center.reject()
             import MacroRK
             from PySide6.QtPdfWidgets import QPdfView
+
             history = MacroRK.ReportHistory(w)
             if not isinstance(history.viewer, QPdfView):
                 raise RuntimeError("Qt PDF unavailable")
@@ -2788,9 +3107,21 @@ def main():
             sample = np.arange(4096, dtype=np.uint16).reshape(64, 64)
             a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
             ai_frame = VisionPreview.ai_vision(sample, "MONOCHROME1", a)
-            hybrid = render_filtered(HYBRID, 65, sample, "MONOCHROME1",
-                                     dv.robust_limits(sample), dict(dv.DEFAULT_SETTINGS), None)
-            if SmartWeld.locate(np.zeros_like(sample), "MONOCHROME1", smart_overview)[0] is not None:
+            hybrid = render_filtered(
+                HYBRID,
+                65,
+                sample,
+                "MONOCHROME1",
+                dv.robust_limits(sample),
+                dict(dv.DEFAULT_SETTINGS),
+                None,
+            )
+            if (
+                SmartWeld.locate(np.zeros_like(sample), "MONOCHROME1", smart_overview)[
+                    0
+                ]
+                is not None
+            ):
                 raise RuntimeError("SMART WELD flat field check failed")
             if hybrid.shape != a.shape or hybrid.dtype != np.uint8:
                 raise RuntimeError("HYBRID smoke test failed")
@@ -2801,7 +3132,10 @@ def main():
         return
     if sys.platform == "win32":
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RedUsersLab.Vision")
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "RedUsersLab.Vision"
+        )
     app = QApplication(sys.argv)
     install_icon(app)
     app.setApplicationName("RedUsersLab152Preview")
