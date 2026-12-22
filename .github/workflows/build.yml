@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.5.2 VISION HYBRID Windows x64
+name: Build RedUsersLab 1.5.5.3 SMART WELD Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "WeldTools.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py WeldTools.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py SmartWeld.py WeldTools.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, WeldTools, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.5.2' and hasattr(GVTools, 'Review')"
+        run: python -c "import PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.5.3' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -82,7 +82,18 @@ jobs:
                   hits=wt.screen(a,photo,(vertical,band),1,mode)
                   assert any(l<=x<l+w and t<=y<t+h for l,t,w,h in hits),(mode,hits)
                   assert not any((l if vertical else t)<=7 for l,t,_,_ in hits)
-          print("Weld region checks passed.")
+          import SmartWeld as sw
+          import GVTools as gv
+          assert sw.DEFAULT_MARGIN==15
+          for vertical, a in [(False,raw),(True,raw.T)]:
+              proposal, note = sw.locate(a,"MONOCHROME1",gv.smart_overview)
+              proposal=wt.validated(proposal,a.shape)
+              assert proposal and proposal[0]==vertical
+              m=wt.mask(a.shape,proposal,1.0)
+              wide=wt.mask(a.shape,proposal,1.3)
+              assert m.any() and np.all(wide>=m)
+          assert sw.locate(np.zeros_like(raw),"MONOCHROME1",gv.smart_overview)[0] is None
+          print("Weld region and SmartWeld checks passed.")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -506,6 +517,23 @@ jobs:
               window.render_future.result(timeout=30)
               window.poll_jobs()
               np.testing.assert_array_equal(window.processed,pro_expected)
+              window.weld_button.setChecked(True)
+              window.weld_generation += 1
+              window.view.weld_tracks=gv.WeldTools.arrays(
+                  (False,[(np.linspace(0,90,31),np.full(31,35.),10.)]))
+              window.weld_warning="test"
+              window.ready_shape()
+              assert not window.inside_only.isEnabled()
+              window.confirm_band.click()
+              window.inside_only.click()
+              assert window.restrict_band()
+              window.margin_band.setValue(20)
+              assert not window.restrict_band() and not window.inside_only.isChecked()
+              window.edit_band.click()
+              assert not window.confirm_band.isEnabled()
+              window.weld_button.setChecked(False)
+              assert not window.restrict_band()
+              print("SmartWeld guard and margin checks passed.")
               print("HYBRID, weld overview, PRO B, AI VISION D and split checks passed.")
               for mm,ok in [(1.49,False),(1.5,True),(3.0,True),(3.01,False)]:
                   assert gv.gap_value([0,0,1,0],mm)['within_range']==ok
@@ -599,7 +627,7 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.5.2"}
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.5.3"}
               assert MacroRK.VERSION=="1.5.4.9" and hasattr(MacroRK.ReportHistory,"release_preview")
               first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
               assert len(first["preview_sha256"])==64
@@ -681,7 +709,7 @@ jobs:
           --name RedUsersLab --icon RedUsersLab.ico --add-data "RedUsersLab.ico;." --contents-directory _internal %RK_OPTION%
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
@@ -702,7 +730,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.5.2 | Industrial Digital Radiography
+          RedUsersLab 1.5.5.3 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -711,7 +739,9 @@ jobs:
           Outside review mode, pink rings are unverified candidates.
           Orange boxes outline edge signals. Blue boxes show central signals.
           Search sensitivity changes the number of candidates. Review all exposures manually.
-          Ctrl+W toggles approximate weld search bands. Verify each overlay manually.
+          Ctrl+W toggles SMART WELD. New bands get 15% extra width on each side.
+          Verify the outline on each exposure before restricting display processing.
+          The margin and manual edits persist. Approval resets after edits or frame changes.
           Ctrl+Shift+W zooms to detected bands. F4 fits the entire frame.
           Ctrl+G opens raw GV profiles, A/B contrast and display filters.
           Ctrl+Shift+N toggles adaptive grain suppression per exposure.
@@ -744,7 +774,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.5.2-VISION-HYBRID-Windows-x64
+          name: RedUsersLab-1.5.5.3-SMART-WELD-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
