@@ -1,5 +1,8 @@
-"""RedUsersLab 1.5.5.6 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.6.0 — raw GV profiles, region contrast and display filters."""
 
+import SmartRead
+import SmartMax
+import ReportDraft
 import threading
 import weakref
 import csv
@@ -56,7 +59,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.5.6"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.6.0"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -71,6 +74,7 @@ FILTERS = [
     "AI VISION · D (эксп.)",
     "VISION HYBRID",
     *clean.NAMES,
+    *SmartMax.NAMES,
 ]
 COLORS = ("#47dfcf", "#ffbf69")
 CENTER = Qt.AlignmentFlag.AlignCenter
@@ -274,6 +278,9 @@ class HybridCache:
 
 
 def render_filtered(mode, strength, *args):
+    if mode in SmartMax.MODES and strength:
+        return SmartMax.render(args[0], args[1], mode, strength, args[3],
+                               lambda: dv.process_image(*args))
     if strength and (mode == clean.MAX or mode in clean.CLEAN):
         raw, photo, limits, settings, *tail = args
         window = tail[0] if tail else None
@@ -1638,7 +1645,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.5.6 · VISION CLEAN · Industrial Digital Radiography"
+            "RedUsersLab 1.5.6.0 · SMART MAX · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1858,7 +1865,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.5.6 VISION CLEAN</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.6.0 SMART MAX</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -2236,9 +2243,24 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         self.clean_button.setStyleSheet("background:#12645c;color:white;font-weight:bold")
         self.clean_button.setToolTip("Три локальные сети. Сброс окна GV и профиля к PRO. Проверяйте по оригиналу.")
         self.clean_button.setObjectName("cleanMenu")
+        self.smart_menu = group("SMART", [
+            (FILTERS[m], lambda n=m: self.lab_preset(n)) for m in (18, 17)
+        ])
+        self.smart_menu.setToolTip("SMART MAX 02 · мелкие детали. 01 · усиление структуры. Сверяйте с оригиналом.")
+        row_clean.addWidget(self.smart_menu)
         row_clean.addWidget(self.max_button)
         row_clean.addWidget(self.clean_button, 1)
         proc.insertLayout(5, row_clean)
+        self.read_menu=group("Наборка и мерник",[
+            ("SMART READ и RULER · весь кадр",lambda:SmartRead.launch(self)),
+            ("SMART READ · текст в ROI",lambda:SmartRead.launch(self,True))])
+        proc.insertWidget(6,self.read_menu)
+        self.report_cards = self.button("Заключение по карточкам · Ctrl+Shift+P", lambda: ReportDraft.launch(self))
+        card_layout = self.output.parentWidget().layout()
+        card_layout.insertWidget(card_layout.indexOf(self.output) + 1, self.report_cards)
+        report_key = QShortcut(QKeySequence("Ctrl+Shift+P"), self)
+        report_key.activated.connect(self.report_cards.click)
+        self.shortcuts.append(report_key)
         self.review = Review(self, head, icon)
         self.ai_button = self.button("AI · Центр", self.open_ai)
         self.ai_button.setToolTip("Статистика и выборки по архиву · Ctrl+Shift+A")
@@ -2302,6 +2324,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def lab_preset(self, mode):
         if self.raw is None or self.current_record() is None:
             return
+        if mode in SmartMax.MODES and not SmartMax.supported(self.raw):
+            return self.info_message("SMART MAX · нужен непостоянный кадр от 16×16.")
         self.apply_profile("PRO")
         self.quiet_button.setChecked(False)
         self.strength.setValue(100)
@@ -2469,6 +2493,12 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             ):
                 self.gap_measure(hit)
 
+        menu.addAction("Дефект по этой линии…").triggered.connect(
+            lambda checked=False: ReportDraft.add_line(self, hit, token, line)
+        )
+        menu.addAction("Заключение по карточкам…").triggered.connect(
+            lambda checked=False: ReportDraft.launch(self) if self.frame_token == token else None
+        )
         menu.addAction("H · Тепловой зазор").triggered.connect(measure_selected)
         for i, width in enumerate(WIDTHS):
             action = menu.addAction(f"Профиль GV · {width} px")
@@ -3045,9 +3075,10 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             self.overview_button.setEnabled(ready)
         if hasattr(self, "clean_button"):
             self.max_button.setEnabled(ready)
+            self.smart_menu.setEnabled(ready)
             self.clean_button.setEnabled(ready)
             self.max_box.setVisible(ready and mode == clean.MAX)
-            full_max = ready and mode == clean.MAX and self.strength.value() == 100
+            full_max = ready and (mode == clean.MAX or mode in SmartMax.MODES) and self.strength.value() == 100
             self.mode.setEnabled(not full_max)
             for pair in self.controls.values():
                 for widget in pair:
@@ -3111,7 +3142,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             fr = self.current_record() or {}
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
-            if mode == clean.MAX or mode in clean.CLEAN:
+            if mode == clean.MAX or mode in clean.CLEAN or mode in SmartMax.MODES:
                 opts = dict(arguments[3], _vision_cache=self.vision_cache)
                 if mode == clean.MAX:
                     opts.update({item[0]: value for item, value in zip(clean.PARAMS, clean.values(fr))})
@@ -3150,6 +3181,9 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         if self.raw is not None and fr and not self.space_held:
             mode = fr.get("gv_filter", 0)
             strength = fr.get("gv_strength", 40)
+            if mode in SmartMax.MODES and not SmartMax.supported(self.raw):
+                self.title_label.setText(self.title_label.text() + " · SMART MAX недоступен, базовый профиль")
+                return
             if mode in range(1, len(FILTERS)) and strength:
                 self.title_label.setText(
                     self.title_label.text()
@@ -3229,7 +3263,7 @@ def main():
                 result = render_filtered(mode, 100, sample, "MONOCHROME1",
                                          dv.robust_limits(sample), options, None)
                 if result.shape != sample.shape or result.dtype != np.uint8 or not np.ptp(result):
-                    raise RuntimeError(f"VISION CLEAN startup failed for {mode}")
+                    raise RuntimeError(f"VISION CLEAN PRO startup failed for {mode}")
             a, b = VisionPreview.preview_pair(sample, "MONOCHROME1")
             ai_frame = VisionPreview.ai_vision(sample, "MONOCHROME1", a)
             hybrid = render_filtered(
