@@ -58,15 +58,22 @@ jobs:
           sample.setflags(write=False)
           settings = dict(gv.dv.DEFAULT_SETTINGS, _vision_cache=vc.FrameCache())
           args = sample, 'MONOCHROME1', gv.dv.robust_limits(sample), settings, None
+          import os
+          modes = (vc.MAX, *vc.CLEAN)
+          print("Commit:", os.getenv("GITHUB_SHA"), "VisionClean:", vc.__file__, flush=True)
+          print(ascii((vc.__doc__ or "").splitlines()[:1]), "modes:", modes, flush=True)
+          assert modes == (11,12,13,14,15,16), f"Wrong VisionClean.py: got {modes}. Replace full file with CLEAN PRO (mode 16)."
           outputs = []
-          for m in (vc.MAX,*vc.CLEAN):
+          for m in modes:
               v=gv.render_filtered(m,100,*args)
               assert v.shape==sample.shape and v.dtype==np.uint8 and np.ptp(v)>0
               settings['negative']=True
               np.testing.assert_array_equal(gv.render_filtered(m,100,*args),255-v)
               settings['negative']=False
               outputs.append(v.tobytes())
-          assert len(set(outputs))==6
+          repeated = [(modes[i], modes[j]) for i in range(len(outputs)) for j in range(i) if outputs[i] == outputs[j]]
+          print("Distinct MAX/CLEAN outputs:", len(set(outputs)), "of 6", flush=True)
+          assert len(set(outputs))==6, f"Identical output for mode pairs {repeated}"
           np.testing.assert_array_equal(saved,sample)
           np.testing.assert_array_equal(vc.max_lut(vc.values({})),np.arange(256))
           print("VISION CLEAN PRO CPU inference, MAX and raw integrity passed.")
