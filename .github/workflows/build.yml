@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.5.3 SMART WELD Windows x64
+name: Build RedUsersLab 1.5.5.4 SMART POROSITY Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,10 +24,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "SmartPorosity.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py SmartWeld.py WeldTools.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py WeldRegion.py SmartWeld.py WeldTools.py SmartPorosity.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,7 +40,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.5.3' and hasattr(GVTools, 'Review')"
+        run: python -c "import PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert GVTools.VERSION == '1.5.5.4' and hasattr(GVTools, 'Review')"
 
       - name: Test automatic weld search
         shell: pwsh
@@ -94,6 +94,36 @@ jobs:
               assert m.any() and np.all(wide>=m)
           assert sw.locate(np.zeros_like(raw),"MONOCHROME1",gv.smart_overview)[0] is None
           print("Weld region and SmartWeld checks passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test SMART POROSITY
+        shell: pwsh
+        run: |
+          @'
+          import numpy as np
+          import SmartPorosity as sp
+          import WeldTools as wt
+          assert wt.sp is sp
+          assert sp.maximum100(sp.readings("0 1,2\n99.999 2\n100 3")) == (5000,99999,2)
+          assert sp.maximum100([[0,1000],[100000,1200]]) == (1200,100000,1)
+          assert sp.maximum100([]) is None
+          for bad in ["12 -1","2 0","nan 2","7 0.0001"]:
+              try: sp.readings(bad)
+              except ValueError: continue
+              raise AssertionError(bad)
+          g=[(30,40,9,9),(50,40,9,9),(70,40,9,9)]
+          assert sp.groups(g,.1)[0][0]=="Ab"
+          assert len(sp.groups(g,.25))==3
+          assert sp.groups(g[:2]+[(45,58,9,9)])[0][0]=="Ac"
+          y,x=np.indices((180,320))
+          ridge=1000*np.exp(-((y-90.)**2)/8)
+          dot=800*np.exp(-((x-140.)**2+(y-90.)**2)/6)
+          assert sp.ridge((ridge+dot).astype("f"),140,90,1)
+          assert not sp.ridge(dot.astype("f"),140,90,1)
+          assert sp.separated(np.array([[10.,0.,0.,0.,0.,10.]]),0,0,5,0,np.ones((1,6)))
+          assert not sp.separated(np.ones((1,6)),0,0,5,0,np.ones((1,6)))
+          print("SmartPorosity checks passed")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -587,6 +617,19 @@ jobs:
               assert gv.export_file(root/'reviews.json',window.path,window.stamp,frames,labels)==2
               review.clear.click()
               assert len(gv.manifest(window)[1])==1
+              window.view.pore_groups=[("Ac",[(9,11,7,9),(30,12,8,7),(20,28,7,7)])]
+              review.group_only.setChecked(True)
+              assert len(review.items)==1
+              review.klass.setCurrentIndex(review.klass.findData("Ac"))
+              review.accept.click()
+              assert len(gv.manifest(window)[1][-1]["members_xyxy"])==3
+              import AICenter as ai
+              group_rows=ai.collect(window.archive_db,window.data_dir,[],threading.Event(),[])
+              assert any(r["mode"]=="group" and r["code"]=="Ac" for r in group_rows)
+              review.reject.click()
+              assert gv.manifest(window)[1][-1]["status"]=="negative"
+              review.clear.click()
+              review.group_only.setChecked(False)
               review.mode.setCurrentIndex(0)
               with patch.object(gv.QInputDialog,'getItem',return_value=(review.klass.itemText(1),True)):
                   review.add_box.click()
@@ -627,7 +670,7 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.5.3"}
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.5.4"}
               assert MacroRK.VERSION=="1.5.4.9" and hasattr(MacroRK.ReportHistory,"release_preview")
               first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
               assert len(first["preview_sha256"])==64
@@ -709,7 +752,7 @@ jobs:
           --name RedUsersLab --icon RedUsersLab.ico --add-data "RedUsersLab.ico;." --contents-directory _internal %RK_OPTION%
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=SmartPorosity --hidden-import=WeldTools --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
@@ -730,13 +773,14 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$root\$dir"
           }
           @"
-          RedUsersLab 1.5.5.3 | Industrial Digital Radiography
+          RedUsersLab 1.5.5.4 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
           Manual boundaries are stored per exposure. Review mode stores human decisions separately.
           Review mode: left-click to select, right-click to decide. Export labels as JSON.
-          Outside review mode, pink rings are unverified candidates.
+          Rings are candidates. Ab and Ac groups require review. Check with line suppression off too.
+          Sum panel uses manual pore sizes per 100 mm in one file, linear coordinates only.
           Orange boxes outline edge signals. Blue boxes show central signals.
           Search sensitivity changes the number of candidates. Review all exposures manually.
           Ctrl+W toggles SMART WELD. New bands get 15% extra width on each side.
@@ -774,7 +818,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.5.3-SMART-WELD-Windows-x64
+          name: RedUsersLab-1.5.5.4-SMART-POROSITY-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
