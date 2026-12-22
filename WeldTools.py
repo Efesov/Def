@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.3.7 · © Алексей Ефесов. Interactive weld bands and visual screening."""
+"""RedUsersLab 1.5.3.4 · © Алексей Ефесов. Interactive weld bands and visual screening."""
 
 import cv2
 import numpy as np
@@ -57,168 +57,52 @@ def local_image(view, original, tracks, width):
     )
 
 
-def _compact(a, inside, sensitivity):
-    # Estimate scatter separately from the smooth local background.
-    low = cv2.GaussianBlur(a, (0, 0), 1.05)
-    hp = np.abs(a - low)
-    rough = cv2.blur(hp, (25, 25))
-    noise = cv2.blur(np.minimum(hp, rough * 2.7), (25, 25)) * 1.42
-    floor = max(float(np.median(noise[inside])) * 0.4, 1e-8)
-    noise = np.maximum(noise, floor)
-    cutoff = (5.4, 3.8, 3.3)[sensitivity]
-    candidates = []
-    for sigma in (1.05, 2.1, 3.8):
-        core = low if sigma == 1.05 else cv2.GaussianBlur(a, (0, 0), sigma)
-        response = core - cv2.GaussianBlur(a, (0, 0), sigma * 2.8)
-        texture = cv2.blur(np.abs(response), (49, 49))
-        contrast = np.maximum(noise, texture * (1.05 + sigma * 0.055))
-        peaks = (response == cv2.dilate(response, np.ones((5, 5), np.uint8))) & inside
-        radius = int(round(sigma * 3.4))
-        peaks &= response > noise * cutoff * 0.42
-        peaks[:radius] = peaks[-radius:] = False
-        peaks[:, :radius] = peaks[:, -radius:] = False
-        y, x = np.nonzero(peaks)
-        if not len(y):
-            continue
-        # Compare the centre to 16 points, pairing opposite directions to reject ramps.
-        ring = []
-        for theta in np.arange(16) * np.pi / 8:
-            ring.append(
-                core[
-                    y + round(radius * np.sin(theta)), x + round(radius * np.cos(theta))
-                ]
-            )
-        diff = core[y, x] - np.stack(ring)
-        pairs = (diff[:8] + diff[8:]) * 0.5
-        denom = contrast[y, x]
-        score = np.median(pairs, axis=0) / denom
-        local = np.mean(diff > denom * 0.7, axis=0)
-        valid = (
-            (score > cutoff)
-            & (local >= (0.875, 0.75, 0.75)[sensitivity])
-            & (np.quantile(pairs, 0.25, axis=0) > denom * cutoff * 0.48)
-        )
-        # Reject locations whose curvature is concentrated in only one direction.
-        xx = cv2.Sobel(core, cv2.CV_32F, 2, 0)[y, x]
-        yy = cv2.Sobel(core, cv2.CV_32F, 0, 2)[y, x]
-        xy = cv2.Sobel(core, cv2.CV_32F, 1, 1)[y, x]
-        trace = -(xx + yy)
-        valid &= np.hypot(xx - yy, 2 * xy) < (0.65, 0.82, 0.89)[sensitivity] * trace
-        valid &= (
-            np.min(pairs, axis=0)
-            > np.median(pairs, axis=0) * (0.36, 0.22, 0.17)[sensitivity]
-        )
-        for j in np.flatnonzero(valid):
-            candidates.append((float(score[j]), int(x[j]), int(y[j]), radius))
-    selected = []
-    for value, x, y, r in sorted(candidates, reverse=True):
-        if any(
-            (x - i) ** 2 + (y - j) ** 2 < max(10, r, s) ** 2 for i, j, s in selected
-        ):
-            continue
-        selected.append((x, y, r))
-        if len(selected) == 24:
-            break
-    return [(x - r, y - r, 2 * r + 1, 2 * r + 1) for x, y, r in selected]
-
-
-def _linear(raw, photo, tracks, width, mode, sensitivity):
-    # Straighten each projection separately. The centre is a proxy for the root.
-    vertical, groups = arrays(tracks)
-    src = raw.T if vertical else raw
-    found = []
-    for u, v, r in groups:
-        start = max(0, int(np.ceil(u.min())))
-        end = min(src.shape[1], int(u.max()) + 1)
-        if end - start < 24:
-            continue
-        axis = np.arange(start, end, dtype=np.float32)
-        centre = np.interp(axis, u, v).astype(np.float32)
-        radius = np.interp(axis, u, r).astype(np.float32) * width
-        half = min(384, int(np.median(radius)))
-        if half < 10:
-            continue
-        offsets = np.arange(-half, half + 1, dtype=np.float32)[:, None] / half
-        ys = centre + radius * offsets
-        xs = np.broadcast_to(axis, ys.shape)
-        if max(src.shape + ys.shape) >= 32767:
-            raise ValueError("Кадр слишком велик для поиска линий")
-        band = cv2.remap(
-            src.astype(np.float32),
-            xs,
-            ys,
-            cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REPLICATE,
-        )
-        if photo == "MONOCHROME2":
-            band = -band
-        smooth = cv2.GaussianBlur(band, (0, 0), 3.2, sigmaY=1.25)
-        gap = min(10, max(4, half // 8))
-        high = smooth - np.roll(smooth, gap, axis=0)
-        low = smooth - np.roll(smooth, -gap, axis=0)
-        # Both flanks must support the ridge. A single step is insufficient.
-        response = np.minimum(high, low)
-        if mode == 3:
-            response = np.maximum(response, np.minimum(-high, -low))
-        sigma = cv2.blur(np.abs(band - smooth), (31, 17))
-        noise = max(1e-7, float(np.median(sigma)) * 0.65)
-        score = response / np.maximum(sigma, noise)
-        zone = (np.abs(offsets) >= 0.43) if mode == 2 else (np.abs(offsets) <= 0.43)
-        valid = zone & (ys >= gap + 1) & (ys < src.shape[0] - gap - 1)
-        valid[: gap + 1] = valid[-gap - 1 :] = False
-        binary = (valid & (score > (2.4, 1.65, 1.15)[sensitivity])).astype(np.uint8)
-        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((1, 5), np.uint8))
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
-        for i in range(1, n):
-            x, y, w, h, size = stats[i].tolist()
-            if w < (22, 14, 10)[sensitivity] or w < h * 2.35 or size < 1.6 * w:
-                continue
-            local = np.s_[y : y + h, x : x + w]
-            use = labels[local] == i
-            yy = ys[local][use]
-            top = int(yy.min())
-            box = (start + x, top, w, int(yy.max()) - top + 1)
-            if vertical:
-                box = (box[1], box[0], box[3], box[2])
-            weight = float(np.median(score[local][use])) * np.sqrt(w)
-            found.append((weight, box))
-    selected = []
-    for _, box in sorted(found, reverse=True):
-        x, y, w, h = box
-        if any(
-            abs(x + w / 2 - i - a / 2) < (w + a) * 0.28
-            and abs(y + h / 2 - j - b / 2) < (h + b) * 0.28
-            for i, j, a, b in selected
-        ):
-            continue
-        selected.append(box)
-        if len(selected) == 24:
-            break
-    return selected
-
-
-def screen(raw, photo, tracks, width, mode, sensitivity=1):
-    """Visual candidates only. Coordinates and filter scales are in source pixels."""
-    if not tracks or not mode:
-        return []
-    if mode in (2, 3):
-        return _linear(raw, photo, tracks, width, mode, sensitivity)
-    if mode != 1:
-        raise ValueError("Неизвестный режим поиска")
+def screen(raw, photo, tracks, width, mode):
+    """Geometric candidates from raw intensities. No acceptance or class decision."""
     area = mask(raw.shape, tracks, width)
+    if not area.any() or not mode:
+        return []
+    inside = cv2.erode(area, np.ones((5, 5), np.uint8))
+    # Limit temporary arrays to the bounding box plus a context margin.
     x, y, w, h = cv2.boundingRect(area)
-    if not w or not h:
-        return []
-    x0 = max(0, x - 52)
-    y0 = max(0, y - 52)
-    sl = np.s_[y0 : y + h + 52, x0 : x + w + 52]
-    inside = cv2.distanceTransform(area[sl], cv2.DIST_L2, 3) > (9, 6, 3)[sensitivity]
-    if not inside.any():
-        return []
+    x0 = max(0, x - 40)
+    y0 = max(0, y - 40)
+    sl = np.s_[y0 : y + h + 40, x0 : x + w + 40]
     a = raw[sl].astype(np.float32)
     if photo == "MONOCHROME2":
         a = -a
-    return [(x0 + x, y0 + y, w, h) for x, y, w, h in _compact(a, inside, sensitivity)]
+    if mode == 3:
+        a = -a
+    soft = cv2.GaussianBlur(a, (0, 0), 1.1)
+    residual = soft - cv2.GaussianBlur(soft, (0, 0), 6 if mode == 2 else 4)
+    signal = np.abs(residual)
+    spread = cv2.blur(signal, (41, 41))
+    floor = (
+        max(1e-8, float(np.median(spread[inside[sl] > 0])) * 0.45)
+        if inside[sl].any()
+        else 1e-8
+    )
+    score = residual / np.maximum(spread, floor)
+    blobs = ((score > (2.0 if mode == 2 else 2.85)) & (inside[sl] > 0)).astype(np.uint8)
+    contours, _ = cv2.findContours(blobs, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    results = []
+    for contour in contours:
+        size = cv2.contourArea(contour)
+        if not 4 <= size <= 2200:
+            continue
+        (_, _), (p, q), _ = cv2.minAreaRect(contour)
+        short, long = sorted((p, q))
+        if short < 1:
+            continue
+        if mode == 2:
+            if long < 14 or long < 3 * short:
+                continue
+        elif long > 38 or long > 2.65 * short or size < 0.38 * long * short:
+            continue
+        l, t, b, d = cv2.boundingRect(contour)
+        peak = float(score[t : t + d, l : l + b].max())
+        results.append((peak * min(size, 65) ** 0.4, (x0 + l, y0 + t, b, d)))
+    return [rect for _, rect in sorted(results, reverse=True)[:24]]
 
 
 def handles(tracks, width):
@@ -234,7 +118,6 @@ class Editable:
     editing = False
     drag_band = None
     suggestions = ()
-    mark_kind = 0
 
     def extras(self, p, t):
         if self.weld_hidden or not self.weld_tracks:
@@ -247,15 +130,6 @@ class Editable:
                 p.drawEllipse(t.map(pt), 5.0, 5.0)
         else:
             for x, y, w, h in self.suggestions:
-                if self.mark_kind in (2, 3):
-                    from PySide6.QtCore import QRectF
-
-                    box = t.mapRect(QRectF(x, y, w, h)).adjusted(-4, -4, 4, 4)
-                    ink = "#ffbf52" if self.mark_kind == 2 else "#a5baff"
-                    for color, size in [("#1c1720", 3.0), (ink, 1.55)]:
-                        p.setPen(QPen(QColor(color), size))
-                        p.drawRoundedRect(box, 3.0, 3.0)
-                    continue
                 pt = t.map(QPointF(x + w / 2, y + h / 2))
                 radius = max(8.0, np.hypot(w, h) * self.zoom * 0.5 + 4)
                 for color, size in [("#271023", 3.0), ("#ff85d1", 1.65)]:
@@ -349,9 +223,9 @@ class Workbench:
         self.screen_mode.addItems(
             [
                 "Поиск выключен",
-                "Поры · округлые точки",
-                "Подрезы · вдоль кромок",
-                "Корень · центральная зона",
+                "Поры · тёмные точки",
+                "Подрезы · тёмные линии",
+                "Включения · светлые точки",
             ]
         )
         self.screen_mode.setToolTip(
@@ -359,17 +233,6 @@ class Workbench:
         )
         self.screen_mode.currentIndexChanged.connect(self.find_hints)
         panel.addWidget(self.screen_mode)
-        self.sensitivity_mode = QComboBox()
-        self.sensitivity_mode.addItems(
-            ["Строгий отбор", "Стандартный отбор", "Расширенный поиск"]
-        )
-        self.sensitivity_mode.setCurrentIndex(1)
-        self.sensitivity_mode.setToolTip(
-            "Строгий режим может пропускать слабые сигналы. Расширенный включает больше помех. Ширина контура влияет на поиск."
-        )
-        self.sensitivity_mode.currentIndexChanged.connect(self.find_hints)
-        self.sensitivity_mode.hide()
-        panel.addWidget(self.sensitivity_mode)
         self.hint_label = self.label("")
         self.hint_label.setStyleSheet("color:#ffb1d9")
         panel.addWidget(self.hint_label)
@@ -481,40 +344,21 @@ class Workbench:
         self.view.update()
         self.hint_label.hide()
         mode = self.screen_mode.currentIndex()
-        self.sensitivity_mode.setVisible(bool(mode and self.view.weld_tracks))
-        self.view.mark_kind = mode
-        if hasattr(self, "review"):
-            self.review.sync()
         if not mode or self.raw is None or not self.view.weld_tracks:
             return
         self.hint_label.setText("Поиск по исходным GV…")
         self.hint_label.show()
-        if hasattr(self, "review"):
-            self.review.sync()
 
         def finish(results):
             if key != self.hint_key:
                 return
             self.view.suggestions = results
             self.view.update()
-            info = [
-                "",
-                "Округлые тёмные участки",
-                "Тёмные линии у краёв зоны",
-                "Ось полосы условна",
-            ][mode]
-            self.hint_label.setText(
-                f"{info} · {len(results)} из макс. 24. Сверьте вручную."
-            )
-
-            if hasattr(self, "review"):
-                self.review.sync()
+            self.hint_label.setText(f"Ориентиров: {len(results)} · требуется проверка")
 
         def failed(msg):
             if key == self.hint_key:
                 self.hint_label.setText(msg)
-                if hasattr(self, "review"):
-                    self.review.sync()
 
         self.hint_job = self.submit(
             screen,
@@ -524,7 +368,6 @@ class Workbench:
                 self.view.weld_tracks,
                 self.view.weld_width,
                 mode,
-                self.sensitivity_mode.currentIndex(),
             ),
             finish,
             failed,
