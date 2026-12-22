@@ -1,11 +1,14 @@
-"""RedUsersLab 1.5.5.3 · © Алексей Ефесов. Interactive weld bands and visual screening."""
+"""RedUsersLab 1.5.5.4 · © Алексей Ефесов. Interactive weld bands and visual screening."""
 
+import SmartPorosity as sp
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt, QPointF
 from PySide6.QtGui import QTransform, QPen, QColor
 from PySide6.QtWidgets import (
-    QPushButton, QSpinBox, QLabel,
+    QPushButton,
+    QSpinBox,
+    QLabel,
     QComboBox,
     QCheckBox,
     QHBoxLayout,
@@ -32,16 +35,25 @@ def validated(result, shape):
     if not result:
         return None
     vertical, groups = arrays(result)
-    h,w = shape[::-1] if vertical else shape
+    h, w = shape[::-1] if vertical else shape
     if not 1 <= len(groups) <= 2:
         raise ValueError("Invalid group count")
-    for x,y,r in groups:
-        if (x.ndim != 1 or len(x) < 2 or x.shape != y.shape or
-                not np.isfinite([x,y,r]).all() or np.any(np.diff(x)<=0) or
-                x[0]<0 or x[-1]>w or np.any(r<=0) or np.any(r>h*2) or
-                np.any(y<0) or np.any(y>h)):
+    for x, y, r in groups:
+        if (
+            x.ndim != 1
+            or len(x) < 2
+            or x.shape != y.shape
+            or not np.isfinite([x, y, r]).all()
+            or np.any(np.diff(x) <= 0)
+            or x[0] < 0
+            or x[-1] > w
+            or np.any(r <= 0)
+            or np.any(r > h * 2)
+            or np.any(y < 0)
+            or np.any(y > h)
+        ):
             raise ValueError("Invalid boundary")
-    return vertical,groups
+    return vertical, groups
 
 
 def pack(result):
@@ -73,7 +85,7 @@ def local_image(view, original, tracks, width):
     )
 
 
-def _compact(a, inside, sensitivity):
+def _compact(a, inside, sensitivity, suppress=True):
     # Estimate scatter separately from the smooth local background.
     low = cv2.GaussianBlur(a, (0, 0), 1.05)
     hp = np.abs(a - low)
@@ -129,8 +141,12 @@ def _compact(a, inside, sensitivity):
     selected = []
     for value, x, y, r in sorted(candidates, reverse=True):
         if any(
-            (x - i) ** 2 + (y - j) ** 2 < max(10, r, s) ** 2 for i, j, s in selected
+            (x - i) ** 2 + (y - j) ** 2 < max(10, r, s) ** 2
+            and not sp.separated(low, x, y, i, j, noise)
+            for i, j, s in selected
         ):
+            continue
+        if suppress and sp.ridge(a, x, y, sensitivity):
             continue
         selected.append((x, y, r))
         if len(selected) == 24:
@@ -213,7 +229,7 @@ def _linear(raw, photo, tracks, width, mode, sensitivity):
     return selected
 
 
-def screen(raw, photo, tracks, width, mode, sensitivity=1):
+def screen(raw, photo, tracks, width, mode, sensitivity=1, suppress=True):
     """Visual candidates only. Coordinates and filter scales are in source pixels."""
     if not tracks or not mode:
         return []
@@ -234,17 +250,20 @@ def screen(raw, photo, tracks, width, mode, sensitivity=1):
     a = raw[sl].astype(np.float32)
     if photo == "MONOCHROME2":
         a = -a
-    return [(x0 + x, y0 + y, w, h) for x, y, w, h in _compact(a, inside, sensitivity)]
+    return [
+        (x0 + x, y0 + y, w, h)
+        for x, y, w, h in _compact(a, inside, sensitivity, suppress)
+    ]
 
 
 def handles(tracks, width, shape=None):
     vertical, groups = tracks
     for j, (u, v, r) in enumerate(groups):
-        for i in np.linspace(0, len(u) - 1, min(13,len(u))).round().astype(int):
+        for i in np.linspace(0, len(u) - 1, min(13, len(u))).round().astype(int):
             for side in (-1, 1):
                 x, y = u[i], v[i] + side * r[i] * width
                 if shape:
-                    y = np.clip(y,0,shape[1 if vertical else 0]-1)
+                    y = np.clip(y, 0, shape[1 if vertical else 0] - 1)
                 yield j, i, side, QPointF(y, x) if vertical else QPointF(x, y)
 
 
@@ -254,14 +273,44 @@ class Editable:
     suggestions = ()
     mark_kind = 0
 
+    pore_groups = ()
+
+    def draw_groups(self, p, t):
+        if self.mark_kind != 1 or self.weld_hidden or self.editing:
+            return
+        from PySide6.QtCore import QRectF
+
+        p.save()
+        p.setBrush(Qt.NoBrush)
+        for tag, boxes in self.pore_groups:
+            if len(boxes) < 3:
+                continue
+            rect = QRectF()
+            for box in boxes:
+                rect = rect.united(t.mapRect(QRectF(*box)))
+            rect = rect.adjusted(-11, -11, 11, 11)
+            ink = QColor("#ffc04d" if tag == "Ab" else "#ff82cc")
+            p.setPen(QPen(ink, 1.5, Qt.DashLine))
+            p.drawRoundedRect(rect, 6, 6)
+            label = QRectF(rect.left(), rect.top() - 20, 76, 19)
+            p.fillRect(label, QColor("#101823"))
+            p.setPen(ink)
+            p.drawText(label, Qt.AlignCenter, f"{tag}? · {len(boxes)}")
+        p.restore()
+
     def extras(self, p, t):
         if self.weld_hidden or not self.weld_tracks:
             return
+        self.draw_groups(p, t)
         p.save()
         if self.editing:
             p.setBrush(QColor("#f8fbff"))
             p.setPen(QPen(QColor("#006462"), 1.8))
-            for _, _, _, pt in handles(self.weld_tracks, self.weld_width, (self.image.height(), self.image.width())):
+            for _, _, _, pt in handles(
+                self.weld_tracks,
+                self.weld_width,
+                (self.image.height(), self.image.width()),
+            ):
                 p.drawEllipse(t.map(pt), 5.0, 5.0)
         else:
             for x, y, w, h in self.suggestions:
@@ -296,7 +345,11 @@ class Editable:
         self.apply_transform(t)
         options = [
             ((t.map(point) - event.position()).manhattanLength(), j, i, s)
-            for j, i, s, point in handles(self.weld_tracks, self.weld_width, (self.image.height(), self.image.width()))
+            for j, i, s, point in handles(
+                self.weld_tracks,
+                self.weld_width,
+                (self.image.height(), self.image.width()),
+            )
         ]
         distance, j, i, side = min(options)
         if distance > 15:
@@ -315,9 +368,11 @@ class Editable:
         if vertical:
             w, h = h, w
         u, v, r = groups[j]
-        lo = np.clip(v - r * self.weld_width,0,h-1)
-        hi = np.clip(v + r * self.weld_width,0,h-1)
-        influence = np.maximum(0, 1 - np.abs(np.arange(len(u)) - i) * min(12,len(u)-1) / (len(u) - 1))
+        lo = np.clip(v - r * self.weld_width, 0, h - 1)
+        hi = np.clip(v + r * self.weld_width, 0, h - 1)
+        influence = np.maximum(
+            0, 1 - np.abs(np.arange(len(u)) - i) * min(12, len(u) - 1) / (len(u) - 1)
+        )
         if side < 0:
             lo = np.minimum(hi - 4, np.maximum(0, lo + dv * influence))
         else:
@@ -364,10 +419,12 @@ class Workbench:
         row = QHBoxLayout()
         row.addWidget(QLabel("Запас с каждой стороны"))
         self.margin_band = QSpinBox()
-        self.margin_band.setRange(0,30)
+        self.margin_band.setRange(0, 30)
         self.margin_band.setSingleStep(5)
         self.margin_band.setSuffix(" %")
-        self.margin_band.setToolTip("Доля ширины полосы (поперёк шва). При 15 % общая ширина 130 %.")
+        self.margin_band.setToolTip(
+            "Доля ширины полосы (поперёк шва). При 15 % общая ширина 130 %."
+        )
         self.margin_band.valueChanged.connect(self.margin_changed)
         row.addWidget(self.margin_band)
         panel.addLayout(row)
@@ -381,7 +438,7 @@ class Workbench:
         self.screen_mode.addItems(
             [
                 "Поиск выключен",
-                "Поры · округлые точки",
+                "SMART POROSITY · поры",
                 "Подрезы · вдоль кромок",
                 "Корень · центральная зона",
             ]
@@ -402,6 +459,12 @@ class Workbench:
         self.sensitivity_mode.currentIndexChanged.connect(self.find_hints)
         self.sensitivity_mode.hide()
         panel.addWidget(self.sensitivity_mode)
+        self.suppress_lines = QCheckBox("Отсекать точки на линиях")
+        self.suppress_lines.setChecked(True)
+        self.suppress_lines.hide()
+        self.suppress_lines.toggled.connect(self.find_hints)
+        panel.addWidget(self.suppress_lines)
+        self.scale.valueChanged.connect(self.regroup)
         self.hint_label = self.label("")
         self.hint_label.setStyleSheet("color:#ffb1d9")
         panel.addWidget(self.hint_label)
@@ -414,9 +477,13 @@ class Workbench:
         self.change_band(self.band_width.value())
 
     def restrict_band(self):
-        return bool(self.weld_button.isChecked() and self.inside_only.isChecked()
-                    and self.confirm_band.isChecked() and self.view.weld_tracks
-                    and not self.edit_band.isChecked())
+        return bool(
+            self.weld_button.isChecked()
+            and self.inside_only.isChecked()
+            and self.confirm_band.isChecked()
+            and self.view.weld_tracks
+            and not self.edit_band.isChecked()
+        )
 
     def guard_band(self, *args):
         has = bool(self.view.weld_tracks)
@@ -450,7 +517,6 @@ class Workbench:
         self.guard_band()
         if active:
             self.weld_note.setText("Тяни точки. Крайние меняют и длину.")
-
 
     def render_band(self, *args):
         if self.raw is not None:
@@ -541,17 +607,33 @@ class Workbench:
             self.render_band()
         self.find_hints()
 
+    def regroup(self, *args):
+        v = self.view
+        v.pore_groups = ()
+        if v.mark_kind == 1 and v.suggestions:
+            step = self.scale.value()
+            v.pore_groups = sp.groups(v.suggestions, step)
+            unit = "4 мм" if step else "34 px · без калибровки"
+            self.hint_label.setText(
+                f"Точек {len(v.suggestions)}/24 · соседство {unit}. Группы условны."
+            )
+            v.update()
+            if hasattr(self, "review"):
+                self.review.sync()
+
     def find_hints(self, *args):
         self.hint_key += 1
         key = self.hint_key
         if self.hint_job:
             self.hint_job.cancel()
         self.view.suggestions = []
+        self.view.pore_groups = ()
         self.view.update()
         self.hint_label.hide()
         mode = self.screen_mode.currentIndex()
         self.sensitivity_mode.setVisible(bool(mode and self.view.weld_tracks))
         self.view.mark_kind = mode
+        self.suppress_lines.setVisible(mode == 1 and bool(self.view.weld_tracks))
         if hasattr(self, "review"):
             self.review.sync()
         if not mode or self.raw is None or not self.view.weld_tracks:
@@ -576,6 +658,7 @@ class Workbench:
                 f"{info} · {len(results)} из макс. 24. Сверьте вручную."
             )
 
+            self.regroup()
             if hasattr(self, "review"):
                 self.review.sync()
 
@@ -594,6 +677,7 @@ class Workbench:
                 self.view.weld_width,
                 mode,
                 self.sensitivity_mode.currentIndex(),
+                self.suppress_lines.isChecked(),
             ),
             finish,
             failed,
