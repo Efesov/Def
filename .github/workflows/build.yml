@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.6.3 SMART VERIFY Windows x64
+name: Build RedUsersLab 1.5.7.0 PRO Windows x64
 on:
   workflow_dispatch:
   push:
@@ -26,10 +26,10 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "SmartMax.py", "ReportDraft.py", "SmartReport.py", "SmartVerify.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "SmartPorosity.py", "SmartRoot20.py", "VisionClean.py", "SmartRead.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "SmartMax.py", "ReportDraft.py", "ProTools.py", "SmartReport.py", "SmartVerify.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "SmartPorosity.py", "SmartRoot20.py", "VisionClean.py", "SmartRead.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py SmartMax.py ReportDraft.py SmartReport.py SmartVerify.py WeldRegion.py SmartWeld.py WeldTools.py SmartPorosity.py SmartRoot20.py VisionClean.py SmartRead.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py SmartMax.py ReportDraft.py ProTools.py SmartReport.py SmartVerify.py WeldRegion.py SmartWeld.py WeldTools.py SmartPorosity.py SmartRoot20.py VisionClean.py SmartRead.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -42,7 +42,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import SmartVerify, SmartMax, SmartReport, ReportDraft, SmartRead, VisionClean, SmartRoot20, PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert callable(getattr(AICenter,'collect',None)), 'Replace AICenter.py with the complete version'; assert GVTools.VERSION == '1.5.6.3' and hasattr(GVTools, 'Review')"
+        run: python -c "import ProTools, SmartVerify, SmartMax, SmartReport, ReportDraft, SmartRead, VisionClean, SmartRoot20, PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert callable(getattr(AICenter,'collect',None)), 'Replace AICenter.py with the complete version'; assert GVTools.VERSION == '1.5.7.0' and hasattr(GVTools, 'Review')"
 
       - name: Test VISION CLEAN PRO models and MAX
         shell: pwsh
@@ -207,6 +207,47 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test PRO measurement and local dataset
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import tempfile, json
+          import numpy as np
+          import ProTools as pro
+          import SmartPorosity as sp
+          from DefectCards import fragment,TYPES
+          raw=np.arange(12800,dtype=np.uint16).reshape(100,128)
+          raw.setflags(write=False)
+          box=[40,43,60,47]
+          assert pro.measure(raw.shape,box,.1)==[.4,2.]
+          assert pro.quality(raw)[-1]==2/raw.size
+          for scale in (0,-1,float("nan")):
+              try: pro.measure(raw.shape,box,scale)
+              except ValueError: pass
+              else: raise AssertionError("Invalid scale")
+          with tempfile.TemporaryDirectory() as td:
+              root=Path(td)
+              card=dict(type=next(s for s in TYPES if s.startswith("Aa ")),size="0,4x2,0",location=1,exposure=1,
+                        interval=[0,0],count=1,mark=">",bbox=box,position_mm="12,3",sum_mm="2",
+                        source_name="sample.dcm",scale_mm=.1)
+              assert fragment(card)=="1)Aa0,4x2,0>;;"
+              card["sample"]=pro.make_crop(raw,box,root/"AI_Pro")
+              card["sum_hash"]=card["confirmed_hash"]=pro.identity(card)
+              record={"frames":[{"defect_cards":[card]}]}
+              data=root/("b"*64+".json")
+              data.write_text(json.dumps(record))
+              assert pro.readings(record)==([[12300,2000]],0)
+              assert sp.maximum100([[12300,2000],[112299,500],[112300,250]])==(2500,12300,2)
+              assert pro.rebuild(root)==(1,0)
+              np.testing.assert_array_equal(np.load(root/"AI_Pro"/card["sample"]["file"]),raw[11:79,8:92])
+              card["size"]="0,7"
+              data.write_text(json.dumps(record))
+              assert pro.rebuild(root)==(0,1) and pro.readings(record)==([],1)
+          print("PRO measurement, 100 mm boundary, GV sample and index passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Test SMART REPORT XLSX
         shell: pwsh
         run: |
@@ -267,6 +308,18 @@ jobs:
               with closing(a.database_connect(db)) as con:
                   assert con.execute("select count(*) from links l join journal j on j.id=l.journal_id where confirmed='manual' and rejected_marks=1").fetchone()[0]==1
                   assert con.execute("select count(*) from smart_report_log").fetchone()[0]==1
+                  current=dict(con.execute("select * from journal").fetchone())
+                  event=sr.previous(con,current,(path.resolve(),"RK"))
+              sr.save(db,current,(path,"RK"),3,None,None,lambda:current,undo=event)
+              with closing(xl.load_workbook(path)) as book:
+                  assert book["RK"]["U2"].value==book["RK"]["R2"].value=="old"
+                  assert book["RK"]["W2"].value=="=1+2"
+              with closing(a.database_connect(db)) as con:
+                  restored=dict(con.execute("select * from journal").fetchone())
+                  assert restored==row
+                  try: sr.previous(con,restored,(path.resolve(),"RK"))
+                  except ValueError: pass
+                  else: raise AssertionError("Undo should not repeat")
               with closing(xl.load_workbook(path)) as book:
                   book["RK"]["U2"]="=1+2"
                   book.save(path)
@@ -853,7 +906,7 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.6.3"}
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.7.0"}
               assert MacroRK.VERSION=="1.5.4.9" and hasattr(MacroRK.ReportHistory,"release_preview")
               first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
               assert len(first["preview_sha256"])==64
@@ -952,7 +1005,7 @@ jobs:
           --name RedUsersLab --icon RedUsersLab.ico --add-data "RedUsersLab.ico;." --contents-directory _internal %RK_OPTION%
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=SmartMax --hidden-import=SmartVerify --hidden-import=scipy.optimize --hidden-import=SmartReport --hidden-import=lxml.etree --hidden-import=ReportDraft --hidden-import=SmartRead --hidden-import=VisionClean --hidden-import=SmartRoot20 --hidden-import=SmartPorosity --hidden-import=WeldTools --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=SmartMax --hidden-import=SmartVerify --hidden-import=scipy.optimize --hidden-import=ProTools --hidden-import=SmartReport --hidden-import=lxml.etree --hidden-import=ReportDraft --hidden-import=SmartRead --hidden-import=VisionClean --hidden-import=SmartRoot20 --hidden-import=SmartPorosity --hidden-import=WeldTools --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
@@ -971,14 +1024,17 @@ jobs:
           MAX uses separate controls (127, 1992, 14929). All profiles retains old MAX.
           SMART READ: optional local Tesseract OCR with eng. Confirm all ruler anchors.
           Compare with the original. Filters may hide or amplify indications.
-          RedUsersLab 1.5.6.3 | Industrial Digital Radiography
+          RedUsersLab 1.5.7.0 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
           Manual boundaries are stored per exposure. Review mode stores human decisions separately.
           Review mode: left-click to select, right-click to decide. Export labels as JSON.
           Rings are candidates. Ab and Ac groups require review. Check with line suppression off too.
-          Sum panel uses manual pore sizes per 100 mm in one file, linear coordinates only.
+          PRO: Ctrl+Shift+M to measure a box, Ctrl+Shift+R to confirm Excel changes.
+          Ctrl+Shift+Q shows raw statistics. Review IQI and original image separately.
+          Analysis menu: refresh local AI_Pro/index.jsonl after changes. No automatic training.
+          Sum uses confirmed single pore sizes on a linear scale in one file, no wrap-around.
           Orange boxes outline edge signals. Blue boxes show central signals.
           Search sensitivity changes the number of candidates. Review all exposures manually.
           Ctrl+W toggles SMART WELD. New bands get 15% extra width on each side.
@@ -1065,7 +1121,7 @@ jobs:
           exe = root / "RedUsersLab.exe"
           out = Path("release")
           out.mkdir(exist_ok=True)
-          package = (out / "RedUsersLab-1.5.6.3-SMART-VERIFY-Windows-x64.zip").absolute()
+          package = (out / "RedUsersLab-1.5.7.0-PRO-Windows-x64.zip").absolute()
           manifest = "SHA256SUMS.txt"
           limit = 1024**3
           
@@ -1140,7 +1196,7 @@ jobs:
               print(f"sha={before}", file=f)
               print(f"path={package.as_posix()}", file=f)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-              print("### RedUsersLab 1.5.6.3 · Проверка пакета", file=f)
+              print("### RedUsersLab 1.5.7.0 · Проверка пакета", file=f)
               print(f"ClamAV 1.5.5 · Папка и ZIP проверены, обнаружений нет. Файлов программы: {len(files)-1}.\n", file=f)
               print(f"Коммит {os.environ['GITHUB_SHA']}\n", file=f)
               print(f"- SHA-256 ZIP `{before}`", file=f)
