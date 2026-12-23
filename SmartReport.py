@@ -1,4 +1,4 @@
-"""RedUsersLab SMART REPORT 1.5.6.3 · Алексей Ефесов."""
+"""RedUsersLab SMART REPORT 1.5.7.0 · Алексей Ефесов."""
 from contextlib import closing
 from datetime import datetime
 import hashlib
@@ -99,6 +99,9 @@ def patch_file(src, out, member, number, changes):
                         break
                 else:
                     line.append(cell)
+            if value is None:
+                cell.attrib.pop("t",None)
+                continue
             cell.set("t","inlineStr")
             xml.SubElement(xml.SubElement(cell,NS+"is"),NS+"t").text = value
         data = xml.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
@@ -116,14 +119,22 @@ def unlocked(path):
     require(os.access(path, os.W_OK), "Нет доступа на запись к журналу.")
 
 
-def save(db_path, row, dest, count, u, r, recheck):
-    validate(u, r)
+def save(db_path, row, dest, count, u, r, recheck, *, undo=None):
+    if undo is None:
+        validate(u, r)
     verify_row(row, count)
     # Match the canonical path used during import (including Windows 8.3 TEMP aliases).
     path = Path(dest[0]).resolve(strict=True)
     sheet = dest[1]
     n = row["row_number"]
     changes = {i:v for i,v,old in [(18,r,row["result"]), (21,u,row["defects"])] if v != old}
+    if undo is not None:
+        with closing(arc.database_connect(db_path)) as db:
+            prior = previous(db,row,(path,sheet))
+        require(prior == undo, "Запись уже изменилась.")
+        r,u = prior["old_r"],prior["old_u"]
+        changes = {i:v for i,v,old in [(18,r,row["result"]), (21,u,row["defects"])] if v!=old}
+        changes = {i:v or None for i,v in changes.items()}
     require(changes, "Нет изменений.")
     unlocked(path)
     original_hash = digest(path)
@@ -160,6 +171,10 @@ def save(db_path, row, dest, count, u, r, recheck):
             db.execute("""CREATE TABLE IF NOT EXISTS smart_report_log(
                 saved_at TEXT, book TEXT, sheet TEXT, row_number INTEGER, report TEXT,
                 old_r TEXT, new_r TEXT, old_u TEXT, new_u TEXT, backup TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS pro_undo(
+                 backup TEXT PRIMARY KEY, new_id TEXT, source_hash TEXT, reverted INTEGER)""")
+            db.execute("INSERT INTO pro_undo VALUES(?,?,?,?)",
+                       (str(backup),updated[0],original_hash,int(undo is not None)))
             db.execute("INSERT INTO smart_report_log VALUES(?,?,?,?,?,?,?,?,?,?)",
                        (arc.time_now(),str(path),sheet,n,row["report"],row["result"],r,
                         row["defects"],u,str(backup)))
@@ -181,6 +196,56 @@ def save(db_path, row, dest, count, u, r, recheck):
     return backup
 
 
+def save_interactive(w,row,dest,count,u,r,check,undo=None):
+    """Run workbook I/O off the GUI thread. Query the live viewer only on Qt's thread."""
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from queue import SimpleQueue, Empty
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QProgressBar
+
+    class Busy(QDialog):
+        def reject(self):
+            pass
+
+        def closeEvent(self,event):
+            event.ignore()
+
+    dlg = Busy(w)
+    dlg.setWindowTitle("Журнал Excel")
+    dlg.setWindowFlag(Qt.WindowCloseButtonHint,False)
+    layout = QVBoxLayout(dlg)
+    layout.addWidget(QLabel(f"Строка {row['row_number']}  ·  Проверка книги и сохранение…"))
+    bar = QProgressBar()
+    bar.setRange(0,0)
+    layout.addWidget(bar)
+    requests = SimpleQueue()
+    def recheck():
+        ticket = Future()
+        requests.put(ticket)
+        return ticket.result(timeout=30)
+    def poll():
+        try:
+            ticket = requests.get_nowait()
+        except Empty:
+            pass
+        else:
+            try:
+                ticket.set_result(check())
+            except Exception as err:
+                ticket.set_exception(err)
+        if job.done():
+            timer.stop()
+            dlg.accept()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(save,w.archive_db,row,dest,count,u,r,recheck,undo=undo)
+        timer = QTimer(dlg)
+        timer.timeout.connect(poll)
+        timer.start(50)
+        dlg.exec()
+        dlg.deleteLater()
+        return job.result()
+
+
 def launch(w):
     try:
         row = w.get_current_journal_link()
@@ -190,7 +255,8 @@ def launch(w):
         n = row["row_number"]
         draft = DefectCards.draft(w.record)
         d = QDialog(w)
-        d.setWindowTitle("SMART REPORT  ·  Журнал Excel")
+        import ProTools
+        d.setWindowTitle("Журнал  ·  SMART REPORT PRO")
         d.resize(710,580)
         v = QVBoxLayout(d)
         v.setSpacing(10)
@@ -203,6 +269,7 @@ def launch(w):
             return t
         label(f"SMART REPORT    /    {row['report']}     ·     {row['line']}     ·     {row['joint']}").setStyleSheet("font-size:18px;color:#61dfca;font-weight:bold")
         label(f"{dest[0]}\nЛист «{dest[1]}»   ·   строка {n}   ·   DCM {count} эксп.   ·   V = {row['exposures']}\n{row['linked_path']}")
+        label(ProTools.summary(w.record)+"  ·  Только подтверждённые размеры на общей шкале, без перехода через ноль. Сумма не включается в U автоматически.")
         label(f"Сейчас в архиве    ·    R{n}   {row['result'] or '—'}    /    U{n}")
         before = QPlainTextEdit()
         before.setPlainText(row["defects"])
@@ -221,6 +288,15 @@ def launch(w):
             h.addWidget(btn)
             btn.setEnabled(bool(value))
             btn.clicked.connect(lambda checked=False,x=value:edit.setPlainText(x))
+        add = QPushButton("Дополнить из карточек")
+        add.setEnabled(bool(draft))
+        def append_cards():
+            text = edit.toPlainText().strip()
+            if draft in text or text.upper()=="ДНО":
+                return w.info_message("Уберите ДНО или проверьте повтор черновика.")
+            edit.setPlainText((text+" "+draft).strip())
+        add.clicked.connect(append_cards)
+        h.addWidget(add)
         v.addWidget(edit)
         h = QHBoxLayout()
         v.addLayout(h)
@@ -230,6 +306,12 @@ def launch(w):
         h.addWidget(result,1)
         status = label("")
         status.setStyleSheet("color:#ffd089")
+        hist = QPushButton("История этой строки · отменить запись")
+        v.addWidget(hist)
+        def open_log():
+            if history(w):
+                d.reject()
+        hist.clicked.connect(open_log)
         tick = QCheckBox("Сверил стык, все экспозиции, полный текст U и решение R")
         v.addWidget(tick)
         go = QPushButton("Проверить изменения →")
@@ -272,7 +354,7 @@ def launch(w):
                             "Изменились карточки или кадры. Откройте окно заново.")
                     return current
                 go.setEnabled(False)
-                path = save(w.archive_db,row,dest,count,u,r,check)
+                path = save_interactive(w,row,dest,count,u,r,check)
             except Exception as exc:
                 refresh()
                 w.error("Закройте книгу в Excel и проверьте доступ. "+str(exc) if isinstance(exc,PermissionError) else str(exc))
@@ -284,3 +366,90 @@ def launch(w):
         d.deleteLater()
     except Exception as exc:
         w.error(str(exc))
+
+
+def entries(db, row, dest):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='smart_report_log'").fetchone():
+        return []
+    return [dict(x) for x in db.execute(
+        """SELECT * FROM smart_report_log WHERE book=? AND sheet=? AND row_number=? AND report=?
+           ORDER BY rowid DESC LIMIT 50""", (str(dest[0]), dest[1], row["row_number"], row["report"]))]
+
+
+def previous(db, row, dest, *, preview=False):
+    logs = entries(db,row,dest)
+    require(logs, "История пуста.")
+    last = logs[0]
+    require(db.execute("SELECT 1 FROM sqlite_master WHERE name='pro_undo'").fetchone(),
+            "Для старой версии доступен только просмотр.")
+    token = db.execute("SELECT * FROM pro_undo WHERE backup=?", (last["backup"],)).fetchone()
+    require(token and not token["reverted"] and token["new_id"] == row["id"],
+            "Для этой версии строки отмена недоступна.")
+    src = Path(last["backup"])
+    require(src.is_file() and digest(src)==token["source_hash"],"Нет проверенной резервной копии.")
+    if preview:
+        return last
+    values, _ = read_row(src, dest[1], row["row_number"])
+    for col, field in [(18,"old_r"),(21,"old_u")]:
+        value = values[col-1]
+        require(value is None or isinstance(value,str), "В исходной ячейке не текст.")
+        require((value or "")==last[field],"Текст резервной копии отличается от истории.")
+    values[17],values[20] = last["new_r"],last["new_u"]
+    check = arc.convert_excel_row(values,row["row_number"],dest[0],dest[1])
+    require(check and check[0]==row["id"], "Изменились данные строки.")
+    return last
+
+
+def history(w):
+    try:
+        row = w.get_current_journal_link()
+        count = len(w.record["frames"])
+        with closing(arc.database_connect(w.archive_db)) as db:
+            dest = target(db)
+            logs = entries(db,row,dest)
+            if not logs:
+                w.info_message("Записей для этой строки пока нет.")
+                return False
+            try:
+                last = previous(db,row,dest,preview=True)
+                reason = "Отменить последнюю запись R и U"
+            except (ValueError,OSError) as exc:
+                last,reason = None,str(exc)
+        d = QDialog(w)
+        d.setWindowTitle(f"История · {row['report']} · {row['line']} · {row['joint']}")
+        d.resize(710,460)
+        layout = QVBoxLayout(d)
+        log = QPlainTextEdit()
+        log.setReadOnly(True)
+        log.setPlainText("\n\n".join(
+            f"{x['saved_at']}   ·   {x['sheet']}   ·   строка {x['row_number']}\n"
+            f"R   {x['old_r']} → {x['new_r']}\nU было   {x['old_u']}\nU стало   {x['new_u']}\n"
+            f"Копия   {x['backup']}" for x in logs))
+        layout.addWidget(log)
+        button = QPushButton(reason)
+        button.setEnabled(last is not None)
+        button.clicked.connect(d.accept)
+        layout.addWidget(button)
+        close = QPushButton("Закрыть")
+        close.clicked.connect(d.reject)
+        layout.addWidget(close)
+        ok = d.exec()
+        d.deleteLater()
+        if not ok or not last:
+            return False
+        m = QMessageBox(w)
+        m.setWindowTitle("Подтверждение отмены")
+        m.setTextFormat(Qt.TextFormat.PlainText)
+        m.setText(f"{dest[0]}\n{dest[1]} · {row['report']} · строка {row['row_number']}\n"
+                  f"Вернуть R — {last['old_r']}\nВернуть U — {last['old_u']}\n"
+                  "Будет создана новая резервная копия. Карточки останутся без изменений.")
+        m.setStandardButtons(QMessageBox.Yes|QMessageBox.No)
+        m.setDefaultButton(QMessageBox.No)
+        if m.exec()!=QMessageBox.Yes:
+            return False
+        backup = save_interactive(w,row,dest,count,None,None,w.get_current_journal_link,undo=last)
+        w.info_message(f"Отмена записана в Excel и архив. Копия до отмены — {backup}")
+        return True
+    except Exception as exc:
+        w.error(str(exc))
+        return False
