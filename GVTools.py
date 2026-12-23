@@ -1,8 +1,9 @@
-"""RedUsersLab 1.5.6.0 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.6.3 — raw GV profiles, region contrast and display filters."""
 
 import SmartRead
 import SmartMax
 import ReportDraft
+import SmartReport
 import threading
 import weakref
 import csv
@@ -59,7 +60,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.6.0"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.6.3"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -1645,7 +1646,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.6.0 · SMART MAX · Industrial Digital Radiography"
+            "RedUsersLab 1.5.6.3 · SMART VERIFY · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1865,7 +1866,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.6.0 SMART MAX</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.6.3 SMART VERIFY</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -2255,6 +2256,12 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             ("SMART READ и RULER · весь кадр",lambda:SmartRead.launch(self)),
             ("SMART READ · текст в ROI",lambda:SmartRead.launch(self,True))])
         proc.insertWidget(6,self.read_menu)
+        self.smart_report = self.button("SMART REPORT · Excel   Ctrl+Shift+R", lambda: SmartReport.launch(self))
+        self.smart_report.setObjectName("primary")
+        proc.insertWidget(7, self.smart_report)
+        report_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
+        report_shortcut.activated.connect(self.smart_report.click)
+        self.shortcuts.append(report_shortcut)
         self.report_cards = self.button("Заключение по карточкам · Ctrl+Shift+P", lambda: ReportDraft.launch(self))
         card_layout = self.output.parentWidget().layout()
         card_layout.insertWidget(card_layout.indexOf(self.output) + 1, self.report_cards)
@@ -3230,6 +3237,9 @@ def main():
                 raise RuntimeError("RedUsersLab.ico failed to load")
             app.setApplicationName("VisionSmoke_" + Path(folder).name)
             app.setOrganizationName("RedUsersLabTests")
+            import SmartVerify
+            if not callable(SmartVerify.launch):
+                raise RuntimeError("SMART VERIFY startup failed")
             w = RedUsersLab153()
             if w.root_button.text()!="SMART ROOT" or not np.isfinite(SmartRoot20.scores(np.zeros((1,14)))).all():
                 raise RuntimeError("SMART ROOT startup failed")
