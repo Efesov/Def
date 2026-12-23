@@ -724,6 +724,9 @@ class ArchiveDialog(QDialog):
         )
         self.export = button(b, "Экспорт XLSX", self.export_excel)
         from MacroRK import show_history
+        import SmartVerify
+        self.verify_button = button(b, "SMART VERIFY", lambda: SmartVerify.launch(self))
+        self.verify_button.setToolTip("Выделите две строки через Ctrl или проверьте весь архив")
         self.history_button = button(b, "Реестр РК", lambda: show_history(self))
         self.stop = button(b, "Остановить", self.cancel.set)
         self.stats_label = QLabel()
@@ -884,6 +887,7 @@ class ArchiveDialog(QDialog):
         self.progress.setVisible(not free)
         self.stop.setEnabled(not free)
         self.rematch.setEnabled(free)
+        self.verify_button.setEnabled(free)
         self.scan.setEnabled(free)
         self.excel.setEnabled(free)
         self.result_filter.setEnabled(journal)
@@ -1046,8 +1050,7 @@ class ArchiveDialog(QDialog):
             )
             table.setSelectionMode(
                 QAbstractItemView.SelectionMode.ExtendedSelection
-                if journal
-                else QAbstractItemView.SelectionMode.SingleSelection
+
             )
             table.setColumnCount(len(headers))
             table.setHorizontalHeaderLabels(headers)
@@ -1124,6 +1127,9 @@ class ArchiveDialog(QDialog):
         r = self.selected()
         if not r:
             picked = self.picked_indices()
+            if self.mode.currentIndex():
+                self.details.setPlainText("\n".join(self.rows[i]["path"] for i in picked))
+                return
             self.details.setPlainText(
                 "\n".join(
                     f"{self.rows[i]['report']}     •     {self.rows[i]['line']}     /     {self.rows[i]['joint']}     •     {self.rows[i]['result']}"
