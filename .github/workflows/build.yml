@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.6.0 SMART MAX Windows x64
+name: Build RedUsersLab 1.5.6.3 SMART VERIFY Windows x64
 on:
   workflow_dispatch:
   push:
@@ -24,23 +24,23 @@ jobs:
       - name: Verify source files
         shell: pwsh
         run: |
-          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "SmartMax.py", "ReportDraft.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "SmartPorosity.py", "SmartRoot20.py", "VisionClean.py", "SmartRead.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
+          foreach ($file in "DefectVision.py", "RedUsersLab.py", "DefectCards.py", "GVTools.py", "SmartMax.py", "ReportDraft.py", "SmartReport.py", "SmartVerify.py", "WeldRegion.py", "SmartWeld.py", "WeldTools.py", "SmartPorosity.py", "SmartRoot20.py", "VisionClean.py", "SmartRead.py", "VisionPreview.py", "AICenter.py", "Atlas.py", "MacroRK.py", "RedUsersLab.ico") {
             if (!(Test-Path $file -PathType Leaf)) { throw "$file not found" }
           }
-          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py SmartMax.py ReportDraft.py WeldRegion.py SmartWeld.py WeldTools.py SmartPorosity.py SmartRoot20.py VisionClean.py SmartRead.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
+          python -m py_compile DefectVision.py RedUsersLab.py DefectCards.py GVTools.py SmartMax.py ReportDraft.py SmartReport.py SmartVerify.py WeldRegion.py SmartWeld.py WeldTools.py SmartPorosity.py SmartRoot20.py VisionClean.py SmartRead.py VisionPreview.py AICenter.py Atlas.py MacroRK.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
 
       - name: Install dependencies
         run: >
-          python -m pip install pywin32 "PySide6>=6.7,<6.11" "numpy>=1.26,<3"
+          python -m pip install "scipy>=1.13,<1.17" "lxml>=5,<7" pywin32 "PySide6>=6.7,<6.11" "numpy>=1.26,<3"
           "opencv-python-headless==4.12.0.88" "pydicom>=3.0,<4"
           "tifffile>=2024.1.1" imagecodecs "pylibjpeg>=2"
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import SmartMax, ReportDraft, SmartRead, VisionClean, SmartRoot20, PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert callable(getattr(AICenter,'collect',None)), 'Replace AICenter.py with the complete version'; assert GVTools.VERSION == '1.5.6.0' and hasattr(GVTools, 'Review')"
+        run: python -c "import SmartVerify, SmartMax, SmartReport, ReportDraft, SmartRead, VisionClean, SmartRoot20, PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert callable(getattr(AICenter,'collect',None)), 'Replace AICenter.py with the complete version'; assert GVTools.VERSION == '1.5.6.3' and hasattr(GVTools, 'Review')"
 
       - name: Test VISION CLEAN PRO models and MAX
         shell: pwsh
@@ -181,6 +181,98 @@ jobs:
               assert result.shape == raw.shape and result.dtype == np.uint8
           assert not raw.flags.writeable and np.array_equal(before, raw)
           print("Image processing checks passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test SMART VERIFY
+        shell: pwsh
+        run: |
+          @'
+          import numpy as np, SmartVerify as sv, threading
+          rng = np.random.default_rng(42)
+          a = rng.normal(scale=32,size=(2,40,1168)).astype('f')
+          b = np.roll(a,31,axis=2)
+          _,flip,hits = sv.match(a,b)
+          assert not flip and len(hits)==4 and all(h[1]-h[0]==31 for h in hits),hits
+          assert sv.match(a,b[:,:,::-1])[1]
+          assert sv.prepare(np.zeros((500,1268),np.uint16))[-1]
+          A = [('a',i,str(i),'',None) for i in range(1,6)]
+          B = [('b',i,str(6-i),'',None) for i in range(1,6)]
+          arrays = [rng.normal(scale=32,size=a.shape).astype('f') for i in range(6)]
+          v,p = sv.analyze(A,B,lambda r: arrays[int(r[2])],threading.Event())
+          assert [(x,y) for x,y,*_ in p]==[(i,6-i) for i in range(1,6)],p
+          print("SMART VERIFY shift, mirror, exclusion and reverse order passed.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test SMART REPORT XLSX
+        shell: pwsh
+        run: |
+          @'
+          import os, tempfile, threading
+          from contextlib import closing
+          from pathlib import Path
+          import openpyxl as xl
+          import SmartReport as sr
+          import RedUsersLab as a
+          from zipfile import ZipFile
+          with tempfile.TemporaryDirectory() as td:
+              path=Path(td)/"test.xlsx"
+              db=Path(td)/"db.sqlite"
+              a.initialize_database(db)
+              book=xl.Workbook()
+              ws=book.active
+              ws.title="RK"
+              for c,x in {"F2":"L1","J2":"S1","S2":"TPI-PK-1378","V2":3,"R2":"old","U2":"old","W2":"=1+2","AF2":"X","U3":"neighbor"}.items():
+                  ws[c]=x
+              ws["U2"].number_format="@"
+              book.create_sheet("Other")["A1"]="test"
+              book.save(path)
+              book.close()
+              def load():
+                  a.import_excel(db,path,"RK",lambda *x:None, threading.Event())
+              load()
+              with closing(a.database_connect(db)) as con:
+                  row=dict(con.execute("select * from journal").fetchone())
+                  con.execute("insert into links values(?,?,?,?,?)",(row["id"],"demo.dcm",1,2,"manual"))
+                  con.commit()
+              def write(n=3):
+                  return sr.save(db,row,(path,"RK"),n,"(0-100)Aa1,2>;;","Ремонт",lambda:row)
+              def reject(n):
+                  old=path.read_bytes()
+                  try:
+                      write(n)
+                  except ValueError:
+                      assert path.read_bytes()==old
+                  else:
+                      raise AssertionError("Unsafe update")
+              reject(4)
+              lock=path.with_name("~$test.xlsx")
+              lock.touch()
+              reject(3)
+              lock.unlink()
+              old=path.read_bytes()
+              backup=write()
+              assert backup.read_bytes()==old
+              with ZipFile(path) as a1, ZipFile(backup) as a2:
+                  assert [x for x in a1.namelist() if a1.read(x)!=a2.read(x)]==["xl/worksheets/sheet1.xml"]
+              with closing(xl.load_workbook(path)) as book:
+                  ws=book["RK"]
+                  assert ws["U2"].value=="(0-100)Aa1,2>;;" and ws["R2"].value=="Ремонт"
+                  assert ws["U2"].number_format=="@" and ws["W2"].value=="=1+2" and ws["U3"].value=="neighbor"
+              reject(3)
+              load()
+              with closing(a.database_connect(db)) as con:
+                  assert con.execute("select count(*) from links l join journal j on j.id=l.journal_id where confirmed='manual' and rejected_marks=1").fetchone()[0]==1
+                  assert con.execute("select count(*) from smart_report_log").fetchone()[0]==1
+              with closing(xl.load_workbook(path)) as book:
+                  book["RK"]["U2"]="=1+2"
+                  book.save(path)
+              load()
+              with closing(a.database_connect(db)) as con:
+                  row=dict(con.execute("select * from journal").fetchone())
+              reject(3)
+          print("SMART REPORT write, backup, archive, conflict and formula checks passed.")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -759,7 +851,7 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.6.0"}
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.6.3"}
               assert MacroRK.VERSION=="1.5.4.9" and hasattr(MacroRK.ReportHistory,"release_preview")
               first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
               assert len(first["preview_sha256"])==64
@@ -858,7 +950,7 @@ jobs:
           --name RedUsersLab --icon RedUsersLab.ico --add-data "RedUsersLab.ico;." --contents-directory _internal %RK_OPTION%
           --collect-all pydicom --collect-all pylibjpeg --collect-all imagecodecs
           --collect-all tifffile --collect-all openpyxl
-          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=SmartMax --hidden-import=ReportDraft --hidden-import=SmartRead --hidden-import=VisionClean --hidden-import=SmartRoot20 --hidden-import=SmartPorosity --hidden-import=WeldTools --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
+          --hidden-import=PySide6.QtPdf --hidden-import=PySide6.QtPdfWidgets --hidden-import=PySide6.QtSvg --hidden-import=MacroRK --hidden-import=win32com.client --hidden-import=pythoncom --hidden-import=pywintypes --hidden-import=SmartWeld --hidden-import=SmartMax --hidden-import=SmartVerify --hidden-import=scipy.optimize --hidden-import=SmartReport --hidden-import=lxml.etree --hidden-import=ReportDraft --hidden-import=SmartRead --hidden-import=VisionClean --hidden-import=SmartRoot20 --hidden-import=SmartPorosity --hidden-import=WeldTools --hidden-import=Atlas --hidden-import=AICenter --hidden-import=VisionPreview --hidden-import=DefectVision --hidden-import=sqlite3
           --hidden-import=pydicom.pixels --hidden-import=pydicom.pixels.decoders
           --hidden-import=libjpeg --hidden-import=openjpeg
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
@@ -884,7 +976,7 @@ jobs:
           MAX uses separate controls (127, 1992, 14929). All profiles retains old MAX.
           SMART READ: optional local Tesseract OCR with eng. Confirm all ruler anchors.
           Compare with the original. Filters may hide or amplify indications.
-          RedUsersLab 1.5.6.0 | Industrial Digital Radiography
+          RedUsersLab 1.5.6.3 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -907,6 +999,7 @@ jobs:
           Display filters may amplify noise and create halos.
           Ctrl+J opens the archive. XLSX import is read-only.
           Ctrl+Shift+J imports linked journal data into empty fields.
+          Ctrl+Shift+R opens SMART REPORT to update R and U in the linked XLSX with backup. Close Excel first.
           Ctrl+Shift+P previews a separate report from all defect cards. Original Excel stays unchanged.
           SMART MAX 01 and 02 are experimental display modes. Verify against original data.
           Ctrl+P runs the RK macro for the linked journal entry. Excel for Windows is required.
@@ -931,7 +1024,7 @@ jobs:
       - name: Upload RedUsersLab portable package
         uses: actions/upload-artifact@v4
         with:
-          name: RedUsersLab-1.5.6.0-SMART-MAX-Windows-x64
+          name: RedUsersLab-1.5.6.3-SMART-VERIFY-Windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
