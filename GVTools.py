@@ -1,9 +1,10 @@
-"""RedUsersLab 1.5.6.3 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.7.0 — raw GV profiles, region contrast and display filters."""
 
 import SmartRead
 import SmartMax
 import ReportDraft
 import SmartReport
+import ProTools
 import threading
 import weakref
 import csv
@@ -60,7 +61,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.6.3"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.7.0"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -717,7 +718,18 @@ class Review:
                 "Замыкание через ноль не учитывается."
             )
         )
+        layout.addWidget(w.label(ProTools.summary(w.record)))
         editor = QPlainTextEdit()
+        def from_cards():
+            rows, skipped = ProTools.readings(w.record)
+            if not rows:
+                return w.info_message("Нет подтверждённых Aa с координатой и размером для суммы.")
+            if editor.toPlainText().strip() and QMessageBox.question(
+                dialog,"Заменить список?", "Заменить введённый список измерениями Aa из карточек?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            editor.setPlainText("\n".join(f"{p/1000:.3f}  {v/1000:.3f}" for p,v in rows))
+        layout.addWidget(w.button("Заполнить список из карточек Aa", from_cards))
         editor.setPlaceholderText("Координата, мм    Размер, мм")
         editor.setPlainText("\n".join(f"{p/1000:.3f}  {v/1000:.3f}" for p, v in old))
         layout.addWidget(editor)
@@ -1646,7 +1658,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.6.3 · SMART VERIFY · Industrial Digital Radiography"
+            "RedUsersLab 1.5.7.0 · PRO · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1866,7 +1878,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.6.3 SMART VERIFY</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.7.0 PRO</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -1884,7 +1896,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         opening.setIcon(icon("M2 19V5h7l3 3h9v3M2 19h17l3-8H5z", "#ffffff"))
         archive_btn = buttons[0]
         archive_btn.setIcon(icon("M3 4h18v5H3z M5 9v11h14V9 M10 13h4"))
-        self.cards_button.setText("Дефекты")
+        self.cards_button.setText("Карточки")
         self.cards_button.setIcon(icon("M4 5h16v15H4z M8 10h8M8 15h5"))
         self.gv_button.setText("Профиль GV")
         self.gv_button.setIcon(icon("M2 12h5l3-8 4 16 3-8h5", "#5de0cc"))
@@ -1985,6 +1997,8 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         ):
             btn.setIcon(icon(path))
         old[0].setText("Рука")
+        old[2].setText("Область")
+        old[2].setToolTip("Выделить область для статистики и анализа")
         orientation = group(
             "Поворот",
             [
@@ -2019,7 +2033,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         panel.addWidget(self.tabs)
         self.tabs.show()
         self.splitter.setChildrenCollapsible(False)
-        self.splitter.setSizes([206, 1040, 294])
+        self.splitter.setSizes([200, 1040, 332])
         for i in range(3):
             self.splitter.setStretchFactor(i, int(i == 1))
         proc = self.tabs.widget(0).widget().layout()
@@ -2256,15 +2270,20 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             ("SMART READ и RULER · весь кадр",lambda:SmartRead.launch(self)),
             ("SMART READ · текст в ROI",lambda:SmartRead.launch(self,True))])
         proc.insertWidget(6,self.read_menu)
-        self.smart_report = self.button("SMART REPORT · Excel   Ctrl+Shift+R", lambda: SmartReport.launch(self))
-        self.smart_report.setObjectName("primary")
-        proc.insertWidget(7, self.smart_report)
+        self.smart_report = self.button("Журнал", lambda: SmartReport.launch(self))
+        self.smart_report.setObjectName("journal")
+        self.smart_report.setToolTip("Запись в U и R с проверкой · Ctrl+Shift+R")
         report_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
         report_shortcut.activated.connect(self.smart_report.click)
         self.shortcuts.append(report_shortcut)
+        for label in self.tabs.widget(self.page).findChildren(QLabel):
+            if label.text().startswith("ТЕСТОВАЯ ВЕРСИЯ"):
+                label.setText("Обведите дефект или проведите линию. Для координат сначала задайте две отметки мерника.")
         self.report_cards = self.button("Заключение по карточкам · Ctrl+Shift+P", lambda: ReportDraft.launch(self))
         card_layout = self.output.parentWidget().layout()
-        card_layout.insertWidget(card_layout.indexOf(self.output) + 1, self.report_cards)
+        card_layout.insertWidget(card_layout.indexOf(self.output)+1,
+            self.button("Перейти к записи в Excel", self.smart_report.click))
+        card_layout.insertWidget(card_layout.indexOf(self.output)+2, self.report_cards)
         report_key = QShortcut(QKeySequence("Ctrl+Shift+P"), self)
         report_key.activated.connect(self.report_cards.click)
         self.shortcuts.append(report_key)
@@ -2292,6 +2311,61 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         seam_key.activated.connect(self.weld_button.click)
         self.shortcuts.append(seam_key)
 
+        for control in (self.gv_button, self.ai_button, self.root_button):
+            head.removeWidget(control)
+            control.hide()
+        self.review.toggle.setText("Проверка")
+        self.review.toggle.setToolTip("Проверить найденные индикации")
+        self.measure_pro = self.button("Обвести дефект", lambda: ProTools.start(self))
+        self.measure_pro.setIcon(icon("M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5M8 12h8M12 8v8","#69dfc8"))
+        self.measure_pro.setToolTip("Прямоугольник → размер → карточка · Ctrl+Shift+M")
+        self.measure_pro.setShortcut(QKeySequence("Ctrl+Shift+M"))
+        self.analysis_menu = group("Анализ", [
+            ("Качество кадра и области    Ctrl+Shift+Q", lambda: ProTools.show_quality(self)),
+            ("Профиль GV    Ctrl+G", self.gv_button.click),
+            ("Сумма пор на 100 мм", self.review.pore_sum),
+            ("Чтение наборки и мерника", lambda: SmartRead.launch(self)),
+            ("",None),
+            ("Поиск Fa · эксперимент    Ctrl+Alt+R", self.root_button.click),
+            ("Центр ИИ    Ctrl+Shift+A", self.open_ai),
+            ("Обновить и открыть набор ИИ", lambda: ProTools.dataset(self)),
+            ("",None),
+            ("История записей Excel и отмена", lambda: SmartReport.history(self)),
+        ])
+        self.read_menu.hide()
+        # Keep the original presets and their shortcuts. Only their presentation changes.
+        for btn in (self.pro_button,self.ai_vision_button,self.max_button,self.smart_menu):
+            btn.hide()
+        self.looks = group("Режимы", [
+            ("VISION PRO · чёткость",self.pro_button.click),
+            ("AI VISION D · эксперимент",self.ai_vision_button.click),
+            ("",None),
+            ("Выравнивание MAX",self.max_button.click),
+            ("SMART MAX 01 · структура",lambda: self.lab_preset(17)),
+            ("SMART MAX 02 · детали",lambda: self.lab_preset(18)),
+        ])
+        row_pro.insertWidget(0,self.looks)
+        row_clean.removeWidget(self.clean_button)
+        row_pro.insertWidget(1,self.clean_button)
+        self.clean_button.setStyleSheet("")
+        self.clean_button.setToolTip("Пять вариантов обработки. Сверяйте с исходным кадром.")
+        self.hybrid_button.setStyleSheet("")
+        self.smart_report.setStyleSheet("background:#14554f;color:#f1fffb;border:1px solid #277f74;font-weight:bold")
+        self.measure_pro.setStyleSheet("background:#193a42;color:#8bf3e0;border:1px solid #2f656c")
+        self.inspector.setMinimumWidth(314)
+        self.cards_button.setToolTip("Карточки индикаций и черновик U · Ctrl+K")
+        self.review.toggle.setText("Поиск")
+        self.review.toggle.setToolTip("Поиск и проверка индикаций")
+        self.section.setItemText(self.page,"Карточки дефектов")
+        self.analysis_menu.setToolTip("Контроль качества, профиль, сумма пор и обучение")
+        self.analysis_menu.menu().insertAction(self.analysis_menu.menu().actions()[4],
+            self.read_menu.menu().actions()[-1])
+        qkey = QShortcut(QKeySequence("Ctrl+Shift+Q"),self)
+        qkey.activated.connect(lambda: ProTools.show_quality(self))
+        self.shortcuts.append(qkey)
+        head.insertWidget(head.indexOf(self.cards_button),self.measure_pro)
+        head.insertWidget(head.indexOf(self.review.toggle)+1,self.smart_report)
+        head.insertWidget(head.indexOf(self.smart_report)+1,self.analysis_menu)
         self.quiet_button.toggled.connect(self.quiet_changed)
         self.quiet_power.valueChanged.connect(self.quiet_changed)
         key = QShortcut(QKeySequence("Ctrl+Shift+N"), self)
@@ -2643,6 +2717,9 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         )
 
     def on_selection(self, kind, data):
+        if kind == "roi" and self.view.picking == "pro":
+            ProTools.finish(self,data)
+            return
         if kind == "roi" and self.view.picking == "manual":
             self.review.finish_manual(data)
             return
@@ -3241,6 +3318,8 @@ def main():
             if not callable(SmartVerify.launch):
                 raise RuntimeError("SMART VERIFY startup failed")
             w = RedUsersLab153()
+            if not hasattr(w,"measure_pro") or w.smart_report.text()!="Журнал":
+                raise RuntimeError("PRO controls unavailable")
             if w.root_button.text()!="SMART ROOT" or not np.isfinite(SmartRoot20.scores(np.zeros((1,14)))).all():
                 raise RuntimeError("SMART ROOT startup failed")
             w.show()
