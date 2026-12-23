@@ -1,4 +1,4 @@
-"""RedUsersLab SMART REPORT 1.5.6.2 · Алексей Ефесов."""
+"""RedUsersLab SMART REPORT 1.5.6.3 · Алексей Ефесов."""
 from contextlib import closing
 from datetime import datetime
 import hashlib
@@ -119,7 +119,9 @@ def unlocked(path):
 def save(db_path, row, dest, count, u, r, recheck):
     validate(u, r)
     verify_row(row, count)
-    path, sheet = dest
+    # Match the canonical path used during import (including Windows 8.3 TEMP aliases).
+    path = Path(dest[0]).resolve(strict=True)
+    sheet = dest[1]
     n = row["row_number"]
     changes = {i:v for i,v,old in [(18,r,row["result"]), (21,u,row["defects"])] if v != old}
     require(changes, "Нет изменений.")
@@ -143,7 +145,11 @@ def save(db_path, row, dest, count, u, r, recheck):
             require(z.testzip() is None, "Ошибка проверки XLSX.")
         with closing(arc.database_connect(db_path)) as db:
             db.execute("BEGIN IMMEDIATE")
-            require(target(db) == dest and recheck() == row, "Сменился файл, стык или журнал.")
+            current_path, current_sheet = target(db)
+            require(current_path == path and current_path.samefile(path),
+                    "Изменился путь к журналу Excel. Повторно откройте SMART REPORT.")
+            require(current_sheet == sheet, "Сменился лист журнала Excel.")
+            require(recheck() == row, "Сменился стык или привязка DCM. Проверьте выбранную строку.")
             require(db.execute("SELECT COUNT(*) FROM journal WHERE row_number=?", (n,)).fetchone()[0]==1
                     and db.execute("SELECT 1 FROM journal WHERE id=?", (row["id"],)).fetchone(),
                     "Строка отсутствует или неоднозначна.")
