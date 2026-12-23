@@ -9,14 +9,16 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       PYTHONUTF8: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Setup Python x64
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           architecture: "x64"
@@ -956,13 +958,6 @@ jobs:
           --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg
           --copy-metadata pylibjpeg-openjpeg GVTools.py
 
-      - name: Test packaged application
-        shell: pwsh
-        run: |
-          $proc = Start-Process -FilePath ".\dist\RedUsersLab\RedUsersLab.exe" -ArgumentList "--smoke-test" -PassThru
-          if (!$proc.WaitForExit(90000)) { $proc.Kill(); throw "Startup timed out" }
-          if ($proc.ExitCode -ne 0) { throw "Startup failed with code $($proc.ExitCode)" }
-
       - name: Create portable folders
         shell: pwsh
         run: |
@@ -1021,11 +1016,162 @@ jobs:
           $size = (Get-ChildItem "dist\RedUsersLab" -Recurse -File | Measure-Object -Property Length -Sum).Sum
           Write-Host "Portable package size (MB)" ([math]::Round($size / 1MB, 2))
 
-      - name: Upload RedUsersLab portable package
-        uses: actions/upload-artifact@v4
+      - name: Install verified ClamAV and update signatures
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import hashlib, os, shutil, subprocess, urllib.request, zipfile
+          
+          home = Path(os.environ["RUNNER_TEMP"]) / "rul-av"
+          home.mkdir()
+          name = "clamav-1.5.5.win.x64"
+          url = f"https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/{name}.zip"
+          expected = "90169f5e551010bfbd0208b50d9b2fa8988ef396cccbd46b0cc8cae03e22a4a4"
+          package = home / "scanner.zip"
+          with urllib.request.urlopen(url, timeout=120) as response, package.open("wb") as stream:
+              shutil.copyfileobj(response, stream)
+          with package.open("rb") as stream:
+              if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                  raise SystemExit("ClamAV download hash mismatch")
+          with zipfile.ZipFile(package) as archive:
+              archive.extractall(home)
+          tools = home / name
+          db = home / "db"
+          db.mkdir()
+          config = home / "freshclam.conf"
+          config.write_text("DatabaseMirror database.clamav.net\n", encoding="ascii")
+          subprocess.run([str(tools / "freshclam.exe"), f"--config-file={config}",
+                          f"--datadir={db}", f"--cvdcertsdir={tools / 'certs'}"],
+                         cwd=tools, check=True, timeout=480)
+          for stem in ("daily", "main"):
+              if not any((db / (stem + ext)).is_file() for ext in (".cvd", ".cld")):
+                  raise SystemExit(f"ClamAV database missing: {stem}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Scan files, test EXE, verify SHA-256 and scan final ZIP
+        id: verified
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import hashlib, os, re, subprocess, zipfile
+          
+          home = Path(os.environ["RUNNER_TEMP"]) / "rul-av"
+          tools = home / "clamav-1.5.5.win.x64"
+          db = home / "db"
+          root = Path("dist/RedUsersLab").resolve(strict=True)
+          exe = root / "RedUsersLab.exe"
+          out = Path("release")
+          out.mkdir(exist_ok=True)
+          package = (out / "RedUsersLab-1.5.6.3-SMART-VERIFY-Windows-x64.zip").absolute()
+          manifest = "SHA256SUMS.txt"
+          limit = 1024**3
+          
+          def digest(stream):
+              return hashlib.file_digest(stream, "sha256").hexdigest()
+          
+          def checksum(path):
+              with path.open("rb") as stream:
+                  return digest(stream)
+          
+          def inventory():
+              files = {}
+              for p in sorted(root.rglob("*")):
+                  if p.is_symlink() or getattr(p.lstat(), "st_file_attributes", 0) & 0x400:
+                      raise RuntimeError(f"Unexpected link: {p}")
+                  if p.is_dir():
+                      continue
+                  if not p.is_file() or p.stat().st_size >= limit:
+                      raise RuntimeError(f"Unsupported file: {p}")
+                  files[p.relative_to(root).as_posix()] = checksum(p)
+              return files
+          
+          def scan(path, minimum):
+              cmd = [str(tools / "clamscan.exe"), f"--database={db}", f"--cvdcertsdir={tools / 'certs'}",
+                     "--official-db-only=yes", "--fail-if-cvd-older-than=7", "--recursive=yes",
+                     "--max-filesize=1024M", "--max-scansize=2048M", "--max-scantime=300000",
+                     "--alert-exceeds-max=yes", "--infected", str(path)]
+              result = subprocess.run(cmd, cwd=tools, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      encoding="utf-8", errors="replace", timeout=600)
+              log = result.stdout
+              print(log, flush=True)
+              if result.returncode:
+                  raise RuntimeError(f"Scan stopped for {path.name}, ClamAV exit {result.returncode}")
+              def metric(name):
+                  m = re.search(r"(?mi)^" + re.escape(name) + r":\s*(\d+)", log)
+                  if not m:
+                      raise RuntimeError(f"Missing ClamAV summary: {name}")
+                  return int(m[1])
+              if (metric("Infected files") or metric("Known viruses") < 1
+                      or metric("Scanned files") < minimum
+                      or re.search(r"(?im)^Total errors:\s*[1-9]|\bERROR\b", log)):
+                  raise RuntimeError("Incomplete or failed antivirus scan")
+          
+          files = inventory()
+          if manifest in files or not exe.is_file() or not exe.stat().st_size:
+              raise RuntimeError("Missing executable or unexpected checksum file")
+          (root / manifest).write_bytes("".join(f"{h}  {n}\n" for n,h in files.items()).encode("utf-8"))
+          files[manifest] = checksum(root / manifest)
+          scan(root, sum((root / n).stat().st_size > 0 for n in files))
+          if inventory() != files:
+              raise RuntimeError("Files changed during scan")
+          subprocess.run([str(exe), "--smoke-test"], check=True, timeout=90)
+          if inventory() != files:
+              raise RuntimeError("Files changed during startup test")
+          with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              for name in files:
+                  z.write(root / name, "RedUsersLab/" + name)
+          if package.stat().st_size >= limit:
+              raise RuntimeError("Package exceeds configured antivirus limit")
+          with zipfile.ZipFile(package) as z:
+              if z.namelist() != ["RedUsersLab/" + n for n in files]:
+                  raise RuntimeError("Unexpected ZIP contents")
+              for n,h in files.items():
+                  with z.open("RedUsersLab/" + n) as stream:
+                      if digest(stream) != h:
+                          raise RuntimeError(f"ZIP verification failed for {n}")
+          before = checksum(package)
+          scan(package, 1)
+          if checksum(package) != before:
+              raise RuntimeError("ZIP changed during scan")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              print(f"sha={before}", file=f)
+              print(f"path={package.as_posix()}", file=f)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              print("### RedUsersLab 1.5.6.3 · Проверка пакета", file=f)
+              print(f"ClamAV 1.5.5 · Папка и ZIP проверены, обнаружений нет. Файлов программы: {len(files)-1}.\n", file=f)
+              print(f"Коммит {os.environ['GITHUB_SHA']}\n", file=f)
+              print(f"- SHA-256 ZIP `{before}`", file=f)
+              print(f"- SHA-256 EXE `{files[exe.name]}`", file=f)
+              print(f"- SHA-256 SHA256SUMS.txt `{files[manifest]}`", file=f)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload verified portable ZIP
+        id: published
+        uses: actions/upload-artifact@v7
         with:
-          name: RedUsersLab-1.5.6.3-SMART-VERIFY-Windows-x64
-          path: dist/
+          path: ${{ steps.verified.outputs.path }}
+          archive: false
           if-no-files-found: error
           retention-days: 30
-          compression-level: 6
+
+      - name: Compare GitHub artifact digest with local ZIP
+        shell: pwsh
+        env:
+          EXPECTED: ${{ steps.verified.outputs.sha }}
+          REMOTE: ${{ steps.published.outputs.artifact-digest }}
+        run: |
+          $actual = $env:REMOTE -replace '^sha256:', ''
+          if ($actual -notmatch '^[a-f0-9]{64}$' -or $actual -ne $env:EXPECTED) {
+            throw "Artifact digest missing or different. Do not use this download."
+          }
+          "SHA-256 опубликованного ZIP совпадает с проверенным пакетом." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Report unsuccessful verification
+        if: failure()
+        shell: pwsh
+        run: |
+          "### Проверка не завершена. Не используйте файлы этого запуска. Смотрите первый упавший шаг." >> $env:GITHUB_STEP_SUMMARY
