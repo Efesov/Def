@@ -1,4 +1,4 @@
-"""RedUsersLab 1.5.7.0 — raw GV profiles, region contrast and display filters."""
+"""RedUsersLab 1.5.7.1 — raw GV profiles, region contrast and display filters."""
 
 import SmartRead
 import SmartMax
@@ -21,7 +21,7 @@ from PySide6.QtGui import (
     QColor,
     QKeySequence,
     QPainter,
-    QPainterPath,
+    QPainterPath, QPolygonF,
     QPixmap,
     QPen,
     QShortcut,
@@ -61,7 +61,7 @@ import DefectVision as dv
 import RedUsersLab as archive
 import DefectCards as cards
 
-VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.7.0"
+VERSION = dv.VERSION = archive.VERSION = cards.VERSION = "1.5.7.1"
 AICenter.VERSION = AICenter.Atlas.VERSION = VERSION
 FILTERS = [
     "Без усиления",
@@ -1280,7 +1280,147 @@ class Review:
         )
 
 
-class GVCanvas(WeldTools.Editable, cards.LineCanvas):
+def display_pitch(frame, scale):
+    """Row and column pitch in raw coordinates. Never assign detector pitch to scale."""
+    if scale > 0 and math.isfinite(scale):
+        return scale, scale, "Объект"
+    for field in ("spacing", "detector"):
+        pair = frame.get(field)
+        if isinstance(pair, (list, tuple)) and len(pair)==2:
+            try:
+                y,x = map(float,pair)
+                if 0 < x <= 100 and 0 < y <= 100:
+                    return y,x,"DCM"
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return 1,1,"px"
+
+
+def length_label(pitch, dx, dy):
+    sy,sx,source = pitch
+    length = math.hypot(dx*sx,dy*sy)
+    if source=="px":
+        text = f"{length:.2f} px"
+    else:
+        text = ("≈ " if source=="DCM" else "") + f"{length:.2f} мм"
+    return text.replace(".",",")
+
+
+def box_labels(pitch, box, rotation=0):
+    x,y,a,b = box
+    labels = (length_label(pitch,a-x,0),length_label(pitch,0,b-y))
+    return labels[::-1] if rotation%180 else labels
+
+
+class DimensionOverlay:
+    pitch = (1,1,"px")
+    measure_boxes = ()
+    label_hits = ()
+
+    def hit_line(self, point):
+        for i,poly in self.label_hits:
+            if self.show_measurements and i<len(self.lines) and poly.containsPoint(
+                    QPointF(point),Qt.FillRule.OddEvenFill):
+                return i
+        visible = self.show_measurements
+        self.show_measurements = False
+        try:
+            return super().hit_line(point)
+        finally:
+            self.show_measurements = visible
+
+    def dimension_paint(self):
+        self.label_hits = []
+        if self.image is None or self.weld_hidden:
+            return
+        boxes = list(self.measure_boxes)
+        lines = list(self.lines)
+        if self.start is not None and self.hover is not None:
+            pt = self.map_raw(self.hover)
+            if self.inside(pt):
+                coords = [self.start.x(),self.start.y(),pt.x(),pt.y()]
+                if self.tool=="line":
+                    lines.append(coords)
+                elif self.tool=="measure":
+                    boxes.append(coords)
+        if not boxes and not lines:
+            return
+        t = QTransform()
+        self.apply_transform(t)
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            f = p.font()
+            f.setPixelSize(15)
+            f.setBold(True)
+            p.setFont(f)
+            ink = QColor("#ffba37")
+            area = QRectF(self.rect()).adjusted(3,3,-3,-3)
+            def tag(text, center, degrees, idx=None):
+                if not self.show_measurements:
+                    return
+                p.save()
+                width = p.fontMetrics().horizontalAdvance(text)+12
+                rect = QRectF(-width/2,-12,width,24)
+                tr = QTransform()
+                tr.translate(center.x(),center.y())
+                tr.rotate(degrees)
+                bounds = tr.mapRect(rect)
+                dx = max(area.left()-bounds.left(), min(0.,area.right()-bounds.right()))
+                dy = max(area.top()-bounds.top(), min(0.,area.bottom()-bounds.bottom()))
+                p.translate(center.x()+dx,center.y()+dy)
+                p.rotate(degrees)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(5,16,29,216))
+                p.drawRoundedRect(rect,4,4)
+                p.setPen(QColor("#81deff"))
+                p.drawText(rect,CENTER,text)
+                if idx is not None:
+                    self.label_hits.append((idx,p.worldTransform().map(QPolygonF(rect))))
+                p.restore()
+
+            for idx,(x,y,a,b) in enumerate(lines):
+                u,v = t.map(QPointF(x,y)),t.map(QPointF(a,b))
+                if not QRectF(u,v).normalized().adjusted(-2,-2,2,2).intersects(area):
+                    continue
+                dx,dy = v.x()-u.x(),v.y()-u.y()
+                angle = (math.degrees(math.atan2(dy,dx))+90)%180-90
+                rad = math.radians(angle)
+                norm = QPointF(-math.sin(rad),math.cos(rad))
+                p.setPen(QPen(ink,1.8))
+                p.drawLine(u,v)
+                for end in (u,v):
+                    p.drawLine(end-norm*6,end+norm*6)
+                mid = (u+v)*.5
+                tag(length_label(self.pitch,a-x,b-y),mid+norm*21,angle,idx)
+            for box in boxes:
+                x,y,a,b = box
+                frame = t.mapRect(QRectF(QPointF(x,y),QPointF(a,b)).normalized())
+                if not frame.intersects(area):
+                    continue
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(ink,1.6))
+                p.drawRect(frame)
+                p.setBrush(QColor("#142031"))
+                for pt in (frame.topLeft(),frame.topRight(),frame.bottomLeft(),frame.bottomRight()):
+                    p.drawEllipse(pt,2.4,2.4)
+                horizontal,vertical = box_labels(self.pitch,box,self.rotation)
+                cx,cy = frame.center().x(),frame.center().y()
+                top = frame.top()-18 if frame.top()>34 else frame.bottom()+18
+                left = frame.left()-18 if frame.left()>34 else frame.right()+18
+                hw = p.fontMetrics().horizontalAdvance(horizontal)/2+6
+                if frame.width()<2*hw:
+                    cx = frame.left()+hw if left<frame.left() else frame.right()-hw
+                tag(horizontal,QPointF(cx,top),0)
+                tag(vertical,QPointF(left,cy),-90)
+            if self.show_measurements and self.pitch[2]=="DCM":
+                text = "≈ по DCM  ·  масштаб объекта не задан"
+                tag(text,QPointF(p.fontMetrics().horizontalAdvance(text)/2+20,20),0)
+        finally:
+            p.end()
+
+
+class GVCanvas(DimensionOverlay, WeldTools.Editable, cards.LineCanvas):
     regions = None
     marker = None
     picking = None
@@ -1298,6 +1438,8 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
     split_cache = None
 
     def clear(self):
+        self.measure_boxes = ()
+        self.label_hits = ()
         self.split_drag = False
         self.split_cache = None
         super().clear()
@@ -1371,6 +1513,19 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
             self.split_drag = False
             event.accept()
             return
+        if (self.tool=="measure" and self.start is not None and self.image is not None
+                and event.button()==Qt.MouseButton.LeftButton):
+            start,end = self.start,self.map_raw(event.position())
+            self.start = None
+            self.dragging = False
+            if self.inside(end):
+                x,a = sorted((start.x(),end.x()))
+                y,b = sorted((start.y(),end.y()))
+                if min(a-x,b-y)*self.zoom>=1:
+                    self.selection.emit("measure",[x,y,a,b])
+            self.update()
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
     def draw_weld(self, p, t):
@@ -1431,8 +1586,14 @@ class GVCanvas(WeldTools.Editable, cards.LineCanvas):
         super().mousePressEvent(event)
 
     def paintEvent(self, event):
-        super().paintEvent(event)
+        labels = self.show_measurements
+        self.show_measurements = False
+        try:
+            super().paintEvent(event)
+        finally:
+            self.show_measurements = labels
         self.draw_divider()
+        self.dimension_paint()
         if self.image is None or not (
             self.weld_tracks
             or (getattr(self, "review", None) and self.review.active)
@@ -1658,7 +1819,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(
-            "RedUsersLab 1.5.7.0 · PRO · Industrial Digital Radiography"
+            "RedUsersLab 1.5.7.1 · PRO · Industrial Digital Radiography"
         )
         self.gv_dock = QDockWidget("Профиль GV   /   Исходные пиксели", self)
         self.gv_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
@@ -1878,7 +2039,7 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         buttons = take(bar)
         logo = take(head)[0]
         logo.setText(
-            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.7.0 PRO</span>'
+            '<span style="font-size:19px;font-weight:700;color:#f4f6fb">Red<span style="color:#ff6268">Users</span>Lab</span> &nbsp; <span style="color:#93a5ba">1.5.7.1 PRO</span>'
         )
         head.setSpacing(6)
         head.setContentsMargins(5, 3, 5, 5)
@@ -2011,7 +2172,13 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         )
         tools.setSpacing(4)
         tools.addStretch()
-        add(tools, *old[:4], self.line_button, orientation)
+        self.rect_measure = self.button("Прямоугольник",lambda:self.tool("measure"))
+        self.rect_measure.setIcon(icon("M3 6h18v13H3z M3 2h18 M1 6v13","#ffbf52"))
+        self.rect_measure.setShortcut(QKeySequence("Shift+R"))
+        self.rect_measure.setToolTip("Измерить ширину и высоту · Shift+R · потяните мышью")
+        old[1].setToolTip("Измерить длину · R · две точки")
+        self.pointer_buttons["measure"] = self.rect_measure
+        add(tools,*old[:2],self.rect_measure,*old[2:4],self.line_button,orientation)
         tools.addStretch()
         self.tool("pan")
         self.cursor_label.setStyleSheet("color:#98afc4;padding:5px")
@@ -2550,8 +2717,47 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             self.gap_sync()
             self.mark_dirty()
 
+    def update_line_button(self):
+        super().update_line_button()
+        fr = self.current_record()
+        if fr and fr.get("measure_boxes"):
+            self.line_button.setText(("Скрыты" if self.lines_hidden else "Замеры")+f" · {len(fr['lines'])+len(fr['measure_boxes'])}")
+
+    def update_overlays(self):
+        super().update_overlays()
+        fr = self.current_record()
+        self.view.measure_boxes = () if self.lines_hidden or not fr else fr.get("measure_boxes",())
+        self.view.update()
+
     def populate_lines(self, menu, hit):
+        if getattr(menu,"rect_submenu",None) is not None:
+            menu.rect_submenu.deleteLater()
+            menu.rect_submenu=None
         super().populate_lines(menu, hit)
+        fr = self.current_record()
+        boxes = list(fr.get("measure_boxes",[])) if fr else []
+        if boxes:
+            snap = self.frame_token
+            def remove(idx):
+                if snap!=self.frame_token or self.current_record() is not fr or fr.get("measure_boxes")!=boxes:
+                    return
+                try:
+                    self.apply_change("measure_boxes",boxes[:idx]+boxes[idx+1:])
+                    self.update_overlays()
+                    self.update_measurements()
+                except Exception as exc:
+                    self.error(str(exc))
+            menu.addSeparator()
+            sub = QMenu("Удалить прямоугольник",menu)
+            menu.rect_submenu = sub
+            menu.addMenu(sub)
+            for idx,box in enumerate(boxes):
+                title = " × ".join(box_labels(self.view.pitch,box,self.view.rotation))
+                sub.addAction(f"№ {idx+1}   {title}").triggered.connect(lambda checked=False,i=idx:remove(i))
+            if not fr.get("lines"):
+                menu.addAction("Показать замеры" if self.lines_hidden else "Скрыть замеры").triggered.connect(self.toggle_lines)
+                menu.addAction("Переключить подписи").triggered.connect(self.toggle_measurement_labels)
+            menu.addAction("Калибровка и измерения").triggered.connect(lambda:self.tabs.setCurrentIndex(1))
         if hit is None:
             return
         token = self.frame_token
@@ -2689,12 +2895,16 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
             self.tool("pan")
 
     def tool(self, name):
+        if name=="measure" and getattr(self,"review",None) and self.review.active:
+            self.review.toggle.setChecked(False)
         if getattr(self.view, "picking", None) == "manual":
             self.review.add_box.setText("+  Обвести вручную")
         self.view.picking = None
         if hasattr(self, "choose_snr"):
             self.choose_snr.setText("Указать центр")
         super().tool(name)
+        if name=="measure":
+            self.statusBar().showMessage("Протяните рамку по диагонали · ПКМ отменяет выделение · R для линейки")
         for key, btn in getattr(self, "pointer_buttons", {}).items():
             btn.setProperty("active", name == key)
             btn.style().unpolish(btn)
@@ -2717,6 +2927,22 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
         )
 
     def on_selection(self, kind, data):
+        if kind=="measure":
+            fr=self.current_record()
+            if fr is None or self.raw is None or self.space_held:
+                return
+            x,y,a,b=data
+            if not (0<=x<a<=self.raw.shape[1] and 0<=y<b<=self.raw.shape[0]):
+                return
+            try:
+                self.lines_hidden=False
+                self.apply_change("measure_boxes",[*fr.get("measure_boxes",[]),list(data)])
+                self.update_overlays()
+                self.update_measurements()
+                self.statusBar().showMessage(" × ".join(box_labels(self.view.pitch,data,self.view.rotation))+"   ·   "+self.view.pitch[2],6000)
+            except Exception as exc:
+                self.error(str(exc))
+            return
         if kind == "roi" and self.view.picking == "pro":
             ProTools.finish(self,data)
             return
@@ -2931,6 +3157,22 @@ class RedUsersLab153(WeldTools.Workbench, cards.RedUsersLab152):
 
     def update_measurements(self):
         super().update_measurements()
+        fr=self.current_record()
+        if self.raw is not None and fr and 0<=self.index<len(self.frames):
+            pitch=display_pitch(self.frames[self.index],self.scale.value())
+            self.view.pitch=pitch
+            info=[]
+            if pitch[2]=="DCM":
+                info.append("≈ по DCM · проверьте масштаб объекта по мернику")
+                for i,(x,y,a,b) in enumerate(fr["lines"],1):
+                    info.append(f"Линия {i}   "+length_label(pitch,a-x,b-y))
+            for i,box in enumerate(fr.get("measure_boxes",[]),1):
+                info.append(f"Рамка {i} (оси снимка)   "+" × ".join(box_labels(pitch,box)))
+            if info:
+                if not fr["lines"]:
+                    self.line_info.clear()
+                self.line_info.appendPlainText("\n".join(info))
+            self.view.update()
         self.sync_gv()
 
     def sync_gv(self):
