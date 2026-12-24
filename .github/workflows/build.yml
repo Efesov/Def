@@ -1,4 +1,4 @@
-name: Build RedUsersLab 1.5.7.0 PRO Windows x64
+name: Build RedUsersLab 1.5.7.1 PRO Windows x64
 on:
   workflow_dispatch:
   push:
@@ -42,7 +42,7 @@ jobs:
           pylibjpeg-libjpeg pylibjpeg-openjpeg "openpyxl>=3.1,<4" "pyinstaller>=6.10,<7"
 
       - name: Verify imports
-        run: python -c "import ProTools, SmartVerify, SmartMax, SmartReport, ReportDraft, SmartRead, VisionClean, SmartRoot20, PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert callable(getattr(AICenter,'collect',None)), 'Replace AICenter.py with the complete version'; assert GVTools.VERSION == '1.5.7.0' and hasattr(GVTools, 'Review')"
+        run: python -c "import ProTools, SmartVerify, SmartMax, SmartReport, ReportDraft, SmartRead, VisionClean, SmartRoot20, PySide6.QtPdfWidgets, sqlite3, openpyxl, cv2, numpy, pydicom, DefectVision, RedUsersLab, DefectCards, GVTools, WeldRegion, SmartWeld, WeldTools, SmartPorosity, VisionPreview, AICenter, Atlas, MacroRK, pythoncom, win32com.client; assert callable(getattr(AICenter,'collect',None)), 'Replace AICenter.py with the complete version'; assert GVTools.VERSION == '1.5.7.1' and hasattr(GVTools, 'Review')"
 
       - name: Test VISION CLEAN PRO models and MAX
         shell: pwsh
@@ -602,6 +602,19 @@ jobs:
               with patch.object(MacroRK,"show") as launch:
                   window.export_pdf()
                   assert MacroRK.prepare(launch.call_args.args[1])==transfer
+              pitch=gv.display_pitch({"spacing":[.124,.124]},0)
+              assert gv.length_label(pitch,10,10)=="≈ 1,75 мм"
+              assert gv.box_labels(pitch,[1,1,12,13])==("≈ 1,36 мм","≈ 1,49 мм")
+              assert gv.box_labels(pitch,[1,1,12,13],90)==("≈ 1,49 мм","≈ 1,36 мм")
+              assert gv.display_pitch({},0)[2]=="px" and gv.display_pitch({},.2)[2]=="Объект"
+              window.rect_measure.click()
+              window.on_selection("measure",[1,1,12,13])
+              assert window.view.measure_boxes==[[1,1,12,13]] and window.current_record()['roi'] is None
+              menu_box=gv.QMenu(window)
+              window.populate_lines(menu_box,None)
+              menu_box.rect_submenu.actions()[0].trigger()
+              assert not window.view.measure_boxes
+              window.tool("pan")
               window.on_selection("line", [10, 20, 90, 20])
               window.scale.setValue(0.125)
               assert window.view.measurement_scale == 0.125
@@ -906,7 +919,7 @@ jobs:
                   view.show()
                   app.processEvents()
                   view.reject()
-              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.7.0"}
+              assert {gv.VERSION,ai.VERSION,Atlas.VERSION,rul.VERSION}=={"1.5.7.1"}
               assert MacroRK.VERSION=="1.5.4.9" and hasattr(MacroRK.ReportHistory,"release_preview")
               first=json.loads(log.read_text(encoding="utf-8").splitlines()[0])
               assert len(first["preview_sha256"])==64
@@ -1024,7 +1037,7 @@ jobs:
           MAX uses separate controls (127, 1992, 14929). All profiles retains old MAX.
           SMART READ: optional local Tesseract OCR with eng. Confirm all ruler anchors.
           Compare with the original. Filters may hide or amplify indications.
-          RedUsersLab 1.5.7.0 | Industrial Digital Radiography
+          RedUsersLab 1.5.7.1 | Industrial Digital Radiography
           Windows 10 / 11 x64 | Test build
           Extract the complete package. Keep _internal beside RedUsersLab.exe.
           Uses the 1.5.2 preview data directory. Ctrl+K opens defect cards.
@@ -1121,7 +1134,7 @@ jobs:
           exe = root / "RedUsersLab.exe"
           out = Path("release")
           out.mkdir(exist_ok=True)
-          package = (out / "RedUsersLab-1.5.7.0-PRO-Windows-x64.zip").absolute()
+          package = (out / "RedUsersLab-1.5.7.1-PRO-Windows-x64.zip").absolute()
           manifest = "SHA256SUMS.txt"
           limit = 1024**3
           
@@ -1196,7 +1209,7 @@ jobs:
               print(f"sha={before}", file=f)
               print(f"path={package.as_posix()}", file=f)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-              print("### RedUsersLab 1.5.7.0 · Проверка пакета", file=f)
+              print("### RedUsersLab 1.5.7.1 · Проверка пакета", file=f)
               print(f"ClamAV 1.5.5 · Папка и ZIP проверены, обнаружений нет. Файлов программы: {len(files)-1}.\n", file=f)
               print(f"Коммит {os.environ['GITHUB_SHA']}\n", file=f)
               print(f"- SHA-256 ZIP `{before}`", file=f)
